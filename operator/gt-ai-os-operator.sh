@@ -22,6 +22,8 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-nuke2"
+OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
 DEFAULT_RELEASE_REPO="GT-Edge-AI-Internal/gt-ai-os-release"
@@ -38,7 +40,7 @@ NUKE_YES=0
 NUKE_CLEAR_AUTH=0
 
 banner() {
-  clear
+  [[ -t 1 ]] && clear
   echo -e "${CYAN}${BOLD}"
   echo "  ╔══════════════════════════════════════════════╗"
   echo "  ║     GT AI OS  —  Operator CLI                ║"
@@ -51,11 +53,36 @@ warn() { echo -e "  ${YELLOW}⚠  $*${RESET}"; }
 info() { echo -e "  ${DIM}    $*${RESET}"; }
 die()  { echo -e "\n${RED}${BOLD}✖  ERROR: $*${RESET}\n" >&2; exit 1; }
 
+# Nuke teardown must never abort on empty grep, read EOF, or benign umount failures (set -euo pipefail).
+unmount_stale_mounts() {
+  local pattern="$1" label="$2"
+  (
+    set +e
+    set +o pipefail
+    local mount_list m count=0
+    mount_list="$(mount 2>/dev/null | grep -F "${pattern}" | awk '{print $3}' | sort -ru)"
+    if [[ -z "${mount_list}" ]]; then
+      info "no ${label} mounts to unmount"
+      exit 0
+    fi
+    while IFS= read -r m; do
+      [[ -n "$m" ]] || continue
+      info "umount -f -l ${m}"
+      umount -f -l "$m" 2>/dev/null || true
+      count=$((count + 1))
+    done <<< "${mount_list}"
+    ok "unmounted ${count} ${label} mount(s)"
+  )
+}
+
 usage() {
   cat <<EOF
 Usage: $0 [command-mode] [options]
 
 Run with no arguments for an interactive menu (Install, Update, Validate, Nuke).
+
+On each run, installs or refreshes the system command ${OPERATOR_SYSTEM_CMD} so you can
+invoke gt-ai-os-operator from anywhere (skipped when already up to date).
 
 Command modes (optional — skip the menu when set):
   --interactive              Install: download operator scripts, run install-ai-os.sh wizard
@@ -218,6 +245,57 @@ check_deps() {
   for dep in curl python3 sudo; do
     command -v "$dep" >/dev/null 2>&1 || die "Required command not found: ${dep}"
   done
+}
+
+resolve_script_path() {
+  local src="$0"
+  if [[ "$src" != /* ]]; then
+    src="$(cd "$(dirname "$src")" && pwd)/$(basename "$src")"
+  fi
+  if command -v readlink >/dev/null 2>&1; then
+    local resolved
+    resolved="$(readlink -f "$src" 2>/dev/null || true)"
+    [[ -n "$resolved" ]] && src="$resolved"
+  fi
+  printf '%s\n' "$src"
+}
+
+file_sha256() {
+  sha256sum "$1" | awk '{print $1}'
+}
+
+operator_system_command_needs_install() {
+  local src="$1"
+  [[ "$src" == "$OPERATOR_SYSTEM_CMD" ]] && return 1
+  [[ ! -f "$OPERATOR_SYSTEM_CMD" ]] && return 0
+  [[ "$(file_sha256 "$src")" != "$(file_sha256 "$OPERATOR_SYSTEM_CMD")" ]]
+}
+
+install_operator_system_command() {
+  local src
+  src="$(resolve_script_path)"
+  [[ -f "$src" ]] || die "Could not resolve operator script path: $0"
+  operator_system_command_needs_install "$src" || return 0
+
+  if [[ ${EUID:-0} -eq 0 ]]; then
+    install -m 0755 "$src" "$OPERATOR_SYSTEM_CMD"
+  elif sudo install -m 0755 "$src" "$OPERATOR_SYSTEM_CMD"; then
+    :
+  else
+    warn "Could not install system command to ${OPERATOR_SYSTEM_CMD} (sudo required)."
+    info "Run manually: sudo install -m 0755 \"${src}\" \"${OPERATOR_SYSTEM_CMD}\""
+    return 0
+  fi
+  ok "System command installed: ${OPERATOR_SYSTEM_CMD}"
+  info "Run: gt-ai-os-operator"
+}
+
+ensure_operator_system_command() {
+  command -v sudo >/dev/null 2>&1 || {
+    warn "sudo not found; skipping install of ${OPERATOR_SYSTEM_CMD}"
+    return 0
+  }
+  install_operator_system_command
 }
 
 check_deps_noninteractive() {
@@ -439,7 +517,7 @@ def request(url: str, accept: str = "application/vnd.github+json") -> bytes:
     req.add_header("Accept", accept)
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
-    req.add_header("User-Agent", "gt-ai-os-install-bootstrap")
+    req.add_header("User-Agent", "gt-ai-os-operator-cli")
     with urllib.request.urlopen(req) as resp:
         return resp.read()
 
@@ -574,7 +652,7 @@ def request(url: str, accept: str = "application/vnd.github+json") -> bytes:
     req.add_header("Accept", accept)
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
-    req.add_header("User-Agent", "gt-ai-os-install-bootstrap")
+    req.add_header("User-Agent", "gt-ai-os-operator-cli")
     with urllib.request.urlopen(req) as resp:
         return resp.read()
 
@@ -602,7 +680,10 @@ PY
 
 verify_tarball_checksum() {
   local tmpdir="$1" asset="$2"
-  grep -F "${asset}" "${tmpdir}/SHA256SUMS" | (cd "${tmpdir}" && sha256sum -c -)
+  local checksum_line
+  checksum_line="$(grep -F "${asset}" "${tmpdir}/SHA256SUMS" || true)"
+  [[ -n "$checksum_line" ]] || die "Checksum entry missing for ${asset} in SHA256SUMS"
+  printf '%s\n' "$checksum_line" | (cd "${tmpdir}" && sha256sum -c -)
 }
 
 maybe_arm_hint() {
@@ -755,16 +836,13 @@ run_nuke() {
   systemctl stop rke2-server rke2-agent 2>/dev/null || true
   systemctl disable rke2-server rke2-agent 2>/dev/null || true
   /usr/local/bin/rke2-killall.sh 2>/dev/null || true
-  sleep 3
+  sleep 5
   ok "RKE2 services stopped"
 
   step "Nuke 2 — Unmount stale Longhorn CSI mounts"
-  mount | grep "driver.longhorn.io" | awk '{print $3}' | sort -r | while read -r m; do
-    umount -l "$m" 2>/dev/null || true
-  done
-  mount | grep /var/lib/kubelet | awk '{print $3}' | sort -r | while read -r m; do
-    umount -l "$m" 2>/dev/null || true
-  done
+  info "operator build: ${OPERATOR_SCRIPT_ID}"
+  unmount_stale_mounts "driver.longhorn.io" "Longhorn CSI"
+  unmount_stale_mounts "/var/lib/kubelet" "kubelet"
   ok "CSI mounts cleaned"
 
   step "Nuke 3 — Remove RKE2 and GT AI OS state"
@@ -841,10 +919,12 @@ reexec_upgrade_non_interactive_as_root() {
 }
 
 reexec_nuke_as_root() {
+  local script_path
+  script_path="$(resolve_script_path)"
   exec sudo -E \
     NUKE_YES="${NUKE_YES}" \
     NUKE_CLEAR_AUTH="${NUKE_CLEAR_AUTH}" \
-    "$0" \
+    "$script_path" \
     --nuke \
     --privileged-reexec \
     ${NUKE_YES:+--yes} \
@@ -962,6 +1042,14 @@ parse_args() {
 }
 
 main() {
+  local arg skip_system_install=0
+  for arg in "$@"; do
+    [[ "$arg" == "--privileged-reexec" ]] && skip_system_install=1
+  done
+  if [[ "$skip_system_install" -eq 0 ]]; then
+    ensure_operator_system_command
+  fi
+
   parse_args "$@"
 
   if [[ -z "$COMMAND_MODE" && "$PRIVILEGED_REEXEC" -eq 0 ]]; then
@@ -1045,6 +1133,7 @@ main() {
         reexec_nuke_as_root
       fi
       [[ "$PRIVILEGED_REEXEC" -eq 1 || ${EUID:-0} -eq 0 ]] || die "Nuke must run as root"
+      install_operator_system_command
       check_deps_noninteractive
       banner
       echo -e "  ${BOLD}Nuke${RESET} — full host reset for a fresh install.\n"
