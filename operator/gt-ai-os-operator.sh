@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-nuke-tmux-fix"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-split"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -446,19 +446,35 @@ umount_with_timeout() {
   return "$rc"
 }
 
+ops_dashboard_session_geometry() {
+  local w="${COLUMNS:-}" h="${LINES:-}"
+  if [[ -z "$w" || -z "$h" || "$w" -lt 80 || "$h" -lt 24 ]]; then
+    if command -v stty >/dev/null 2>&1; then
+      read -r h w < <(stty size 2>/dev/null || echo "40 120")
+    fi
+  fi
+  w="${w:-120}"
+  h="${h:-40}"
+  [[ "$w" -lt 80 ]] && w=120
+  [[ "$h" -lt 24 ]] && h=40
+  printf '%s %s' "$w" "$h"
+}
+
 start_ops_dashboard_session() {
   local session="$1" left_cmd="$2" k9s_cmd="$3" work_runner="$4"
-  local -a new_args=(-d -s "$session")
-  if [[ -n "${LINES:-}" && -n "${COLUMNS:-}" && "${LINES:-0}" -gt 0 && "${COLUMNS:-0}" -gt 0 ]]; then
-    new_args+=(-x "$COLUMNS" -y "$LINES")
-  fi
+  local geom w h
+  geom="$(ops_dashboard_session_geometry)"
+  w="${geom%% *}"
+  h="${geom##*}"
   tmux has-session -t "$session" 2>/dev/null && tmux kill-session -t "$session" 2>/dev/null || true
-  tmux new-session "${new_args[@]}" bash -lc \
+  # Detached sessions need explicit geometry so split-window works (tmux 3.x defaults to 80x24).
+  tmux new-session -d -s "$session" -x "$w" -y "$h" bash -lc \
     "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_WORK_LOG='${GT_AI_OS_OPERATOR_WORK_LOG}' GT_AI_OS_OPERATOR_LEFT_VIEW_MODE='${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}'; exec ${left_cmd}" \
     || return 1
   tmux set-option -t "$session" history-limit 50000 2>/dev/null || true
   tmux set-option -t "$session" remain-on-exit on 2>/dev/null || true
-  tmux split-window -h -t "${session}:0" -p 55 bash -lc \
+  # tmux 3.4+: -p for split-window is gone; use -l with a percentage or "size missing" / split fails.
+  tmux split-window -h -l 55% -t "${session}:0" bash -lc \
     "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_OPERATOR_CLUSTER_SCOPE='${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}'; exec ${k9s_cmd}" \
     || return 1
   nohup bash -lc "exec ${work_runner}" >/dev/null 2>&1 &
