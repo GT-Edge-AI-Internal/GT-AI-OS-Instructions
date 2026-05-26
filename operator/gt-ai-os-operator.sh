@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-two-pane"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-nuke-tmux-fix"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -420,6 +420,54 @@ ensure_tmux_for_ops_dashboard() {
   command -v tmux >/dev/null 2>&1
 }
 
+# umount can block indefinitely on busy CSI mounts; never stall nuke.
+umount_with_timeout() {
+  local mountpoint="$1" secs="${2:-20}"
+  local rc=0
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" umount -f -l "$mountpoint" 2>/dev/null
+    rc=$?
+  else
+    umount -f -l "$mountpoint" 2>/dev/null &
+    local pid=$! waited=0
+    while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt "$secs" ]]; do
+      sleep 1
+      waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+      rc=124
+    else
+      wait "$pid" 2>/dev/null || true
+      rc=$?
+    fi
+  fi
+  return "$rc"
+}
+
+start_ops_dashboard_session() {
+  local session="$1" left_cmd="$2" k9s_cmd="$3" work_runner="$4"
+  local -a new_args=(-d -s "$session")
+  if [[ -n "${LINES:-}" && -n "${COLUMNS:-}" && "${LINES:-0}" -gt 0 && "${COLUMNS:-0}" -gt 0 ]]; then
+    new_args+=(-x "$COLUMNS" -y "$LINES")
+  fi
+  tmux has-session -t "$session" 2>/dev/null && tmux kill-session -t "$session" 2>/dev/null || true
+  tmux new-session "${new_args[@]}" bash -lc \
+    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_WORK_LOG='${GT_AI_OS_OPERATOR_WORK_LOG}' GT_AI_OS_OPERATOR_LEFT_VIEW_MODE='${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}'; exec ${left_cmd}" \
+    || return 1
+  tmux set-option -t "$session" history-limit 50000 2>/dev/null || true
+  tmux set-option -t "$session" remain-on-exit on 2>/dev/null || true
+  tmux split-window -h -t "${session}:0" -p 55 bash -lc \
+    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_OPERATOR_CLUSTER_SCOPE='${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}'; exec ${k9s_cmd}" \
+    || return 1
+  nohup bash -lc "exec ${work_runner}" >/dev/null 2>&1 &
+  echo $! > "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
+  tmux select-pane -t "${session}:0.0" 2>/dev/null || true
+  tmux display-message -t "$session" "GT AI OS ops dashboard — left: s=summary d=detailed | right: n/k/a pod scope" 2>/dev/null || true
+  return 0
+}
+
 build_ops_dashboard_work_cmd() {
   local script_path="$1"
   local ns="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
@@ -484,29 +532,35 @@ maybe_wrap_ops_dashboard() {
   work_runner="${GT_AI_OS_OPERATOR_OPS_DIR}/work-run-$$.sh"
   write_ops_work_runner_script "$work_runner" "$work_body" 1
 
-  tmux has-session -t "$session" 2>/dev/null && tmux kill-session -t "$session" 2>/dev/null || true
-
-  tmux new-session -d -s "$session" -x 220 -y 60 bash -lc \
-    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_WORK_LOG='${GT_AI_OS_OPERATOR_WORK_LOG}' GT_AI_OS_OPERATOR_LEFT_VIEW_MODE='${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}'; exec ${left_cmd}"
-  tmux set-option -t "$session" history-limit 50000
-  tmux set-option -t "$session" remain-on-exit on
-  tmux split-window -h -t "${session}:0" -p 55 bash -lc \
-    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' NAMESPACE='${ns}' GT_AI_OS_NAMESPACE='${ns}' GT_AI_OS_OPERATOR_CLUSTER_SCOPE='${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}'; exec ${k9s_cmd}"
-  nohup bash -lc "exec ${work_runner}" >/dev/null 2>&1 &
-  echo $! > "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
-  tmux select-pane -t "${session}:0.0"
-  tmux display-message -t "$session" "GT AI OS ops dashboard — left: s=summary d=detailed | right: n/k/a pod scope"
-  tmux attach-session -t "$session"
+  local tmux_rc=0
+  set +e
+  start_ops_dashboard_session "$session" "$left_cmd" "$k9s_cmd" "$work_runner"
+  tmux_rc=$?
+  if [[ "$tmux_rc" -eq 0 ]]; then
+    tmux attach-session -t "$session"
+    tmux_rc=$?
+  fi
+  set -e
+  if [[ "$tmux_rc" -ne 0 ]]; then
+    if [[ -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" ]]; then
+      kill "$(cat "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null)" 2>/dev/null || true
+      rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
+    fi
+    tmux kill-session -t "$session" 2>/dev/null || true
+    warn "Ops dashboard could not start (tmux exit ${tmux_rc}) — continuing in plain mode"
+    return 0
+  fi
   exit 0
 }
 
 # Nuke teardown must never abort on empty grep, read EOF, or benign umount failures (set -euo pipefail).
 unmount_stale_mounts() {
   local pattern="$1" label="$2"
+  local umount_timeout="${GT_AI_OS_OPERATOR_UMOUNT_TIMEOUT:-20}"
   (
     set +e
     set +o pipefail
-    local mount_list m count=0
+    local mount_list m count=0 failed=0 rc
     mount_list="$(mount 2>/dev/null | grep -F "${pattern}" | awk '{print $3}' | sort -ru)"
     if [[ -z "${mount_list}" ]]; then
       info "no ${label} mounts to unmount"
@@ -514,11 +568,22 @@ unmount_stale_mounts() {
     fi
     while IFS= read -r m; do
       [[ -n "$m" ]] || continue
-      info "umount -f -l ${m}"
-      umount -f -l "$m" 2>/dev/null || true
-      count=$((count + 1))
+      info "umount -f -l ${m} (timeout ${umount_timeout}s)"
+      umount_with_timeout "$m" "$umount_timeout"
+      rc=$?
+      if [[ "$rc" -eq 0 ]]; then
+        count=$((count + 1))
+      else
+        failed=$((failed + 1))
+        warn "umount timed out or failed for ${m} (exit ${rc}) — continuing nuke"
+      fi
     done <<< "${mount_list}"
-    ok "unmounted ${count} ${label} mount(s)"
+    if [[ "$count" -gt 0 ]]; then
+      ok "unmounted ${count} ${label} mount(s)"
+    fi
+    if [[ "$failed" -gt 0 ]]; then
+      warn "${failed} ${label} mount(s) still present — Nuke 3 will remove state paths"
+    fi
   )
 }
 
@@ -1240,7 +1305,6 @@ run_interactive_installer() {
 }
 
 run_non_interactive_install() {
-  maybe_wrap_ops_dashboard
   local ops_extract ops_root admin_asset ops_asset
   setup_admin_env
   maybe_arm_hint
@@ -1249,6 +1313,8 @@ run_non_interactive_install() {
   apt-get update -qq
   apt-get install -y -qq ca-certificates curl git python3 tar apparmor apparmor-utils open-iscsi cryptsetup zstd tmux
   command -v helm >/dev/null || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+  maybe_wrap_ops_dashboard
 
   GT_AI_OS_OPERATOR_INSTALL_TMPDIR="$(mktemp -d)"
   ops_extract="${GT_AI_OS_OPERATOR_INSTALL_TMPDIR}/operator-scripts"
