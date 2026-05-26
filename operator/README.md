@@ -7,11 +7,14 @@ Single system command for **local-dev** installs and day-two operations on Ubunt
 Downloads the **latest** operator from GitHub and **replaces** any older **`./gt-ai-os-operator.sh`** and **`/usr/local/bin/gt-ai-os-operator`**.
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh?$(date +%s)" -o gt-ai-os-operator.sh
+curl -fsSL "https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh" -o gt-ai-os-operator.sh
 chmod +x gt-ai-os-operator.sh
+grep -qE 'new-session -d -s "\$session" -x' gt-ai-os-operator.sh && { echo "operator too old (ops dashboard height invalid bug) — contact GT"; exit 1; }
 sudo install -m 0755 gt-ai-os-operator.sh /usr/local/bin/gt-ai-os-operator
 gt-ai-os-operator
 ```
+
+Uses git tag **`operator-latest`** (not **`main`**) so GitHub raw CDN serves the current build. Current build ID: **`gt-ai-os-operator-2026-05-26-tmux34-geomfix`**.
 
 Re-run this block before **Install**, **Update**, or **Nuke** whenever GT publishes an operator fix.
 
