@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-split2"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-geomfix"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -446,29 +446,37 @@ umount_with_timeout() {
   return "$rc"
 }
 
-ops_dashboard_session_geometry() {
-  local w="${COLUMNS:-}" h="${LINES:-}"
-  if [[ -z "$w" || -z "$h" || "$w" -lt 80 || "$h" -lt 24 ]]; then
-    if command -v stty >/dev/null 2>&1; then
-      read -r h w < <(stty size 2>/dev/null || echo "40 120")
-    fi
+ops_dashboard_sanitize_dimension() {
+  local raw="${1:-}" default="$2" min="$3" max="$4"
+  local digits="${raw//[^0-9]/}"
+  if [[ -z "$digits" ]]; then
+    printf '%s' "$default"
+    return 0
   fi
-  w="${w:-120}"
-  h="${h:-40}"
-  [[ "$w" -lt 80 ]] && w=120
-  [[ "$h" -lt 24 ]] && h=40
-  printf '%s %s' "$w" "$h"
+  if (( digits < min )); then
+    printf '%s' "$default"
+    return 0
+  fi
+  if (( digits > max )); then
+    printf '%s' "$max"
+    return 0
+  fi
+  printf '%s' "$digits"
 }
 
-ops_dashboard_prepare_terminal() {
-  local geom w h
-  geom="$(ops_dashboard_session_geometry)"
-  w="${geom%% *}"
-  h="${geom##*}"
-  export LINES="$h" COLUMNS="$w"
+ops_dashboard_session_geometry() {
+  local w h rows cols
+  w="$(ops_dashboard_sanitize_dimension "${COLUMNS:-}" 120 80 512)"
+  h="$(ops_dashboard_sanitize_dimension "${LINES:-}" 40 24 256)"
   if command -v stty >/dev/null 2>&1; then
-    stty rows "$h" cols "$w" 2>/dev/null || true
+    if read -r rows cols < <(stty size 2>/dev/null); then
+      if [[ -n "${cols:-}" && -n "${rows:-}" ]]; then
+        w="$(ops_dashboard_sanitize_dimension "$cols" "$w" 80 512)"
+        h="$(ops_dashboard_sanitize_dimension "$rows" "$h" 24 256)"
+      fi
+    fi
   fi
+  printf '%s %s' "$w" "$h"
 }
 
 ops_dashboard_split_right_pane() {
@@ -486,15 +494,15 @@ ops_dashboard_split_right_pane() {
 
 start_ops_dashboard_session() {
   local session="$1" left_cmd="$2" k9s_cmd="$3" work_runner="$4"
-  local geom w h
-  geom="$(ops_dashboard_session_geometry)"
-  w="${geom%% *}"
-  h="${geom##*}"
+  local pane_init tmux_err
   tmux has-session -t "$session" 2>/dev/null && tmux kill-session -t "$session" 2>/dev/null || true
-  # Detached sessions need explicit geometry so split-window works (tmux 3.x defaults to 80x24).
-  tmux new-session -d -s "$session" -x "$w" -y "$h" bash -lc \
-    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_WORK_LOG='${GT_AI_OS_OPERATOR_WORK_LOG}' GT_AI_OS_OPERATOR_LEFT_VIEW_MODE='${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}'; exec ${left_cmd}" \
-    || return 1
+  pane_init="export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_WORK_LOG='${GT_AI_OS_OPERATOR_WORK_LOG}' GT_AI_OS_OPERATOR_LEFT_VIEW_MODE='${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}'; exec ${left_cmd}"
+  # Detached sessions use tmux defaults (80x24); the client resizes on attach. Do not pass -x/-y from
+  # COLUMNS/LINES — under sudo or some SSH sessions those values are non-numeric and tmux prints "height invalid".
+  tmux_err="$(tmux new-session -d -s "$session" bash -lc "$pane_init" 2>&1)" || {
+    [[ -n "$tmux_err" ]] && printf '%s\n' "$tmux_err" >&2
+    return 1
+  }
   tmux set-option -t "$session" history-limit 50000 2>/dev/null || true
   tmux set-option -t "$session" remain-on-exit on 2>/dev/null || true
   ops_dashboard_split_right_pane "$session" "$k9s_cmd" || return 1
@@ -575,7 +583,6 @@ maybe_wrap_ops_dashboard() {
   start_ops_dashboard_session "$session" "$left_cmd" "$k9s_cmd" "$work_runner"
   tmux_rc=$?
   if [[ "$tmux_rc" -eq 0 ]]; then
-    ops_dashboard_prepare_terminal
     tmux attach-session -t "$session" 2>/dev/null
     tmux_rc=$?
   fi
