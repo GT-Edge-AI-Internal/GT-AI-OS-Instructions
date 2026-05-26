@@ -1,21 +1,27 @@
 #!/usr/bin/env bash
 # ================================================================
-#  GT AI OS — Install bootstrap (interactive + non-interactive)
+#  GT AI OS — Operator CLI (install, update, validate, nuke)
 #
 #  Standalone entrypoint: curl the published script, chmod +x, run.
+#  With no arguments, shows an interactive menu to pick a function.
 #
-#  Published bootstrap URL (GT-AI-OS-Instructions):
-#    https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/install-bootstrap/get-install-ai-os.sh
+#  Published URL (GT-AI-OS-Instructions):
+#    https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh
 #
 #  Usage:
-#    curl -fsSL <url> -o get-install-ai-os.sh
-#    chmod +x get-install-ai-os.sh
-#    ./get-install-ai-os.sh --interactive
-#    ./get-install-ai-os.sh --non-interactive [--lan-ip ...] [--version ...] ...
+#    curl -fsSL <url> -o gt-ai-os-operator.sh
+#    chmod +x gt-ai-os-operator.sh
+#    ./gt-ai-os-operator.sh
+#    ./gt-ai-os-operator.sh --interactive
+#    ./gt-ai-os-operator.sh --non-interactive [--lan-ip ...] [--version ...] ...
+#    ./gt-ai-os-operator.sh --validate [--namespace ...] [--lan-ip ...]
+#    ./gt-ai-os-operator.sh --upgrade-interactive [--namespace ...] [--version ...]
+#    ./gt-ai-os-operator.sh --upgrade-non-interactive --version ... [--namespace ...]
+#    ./gt-ai-os-operator.sh --nuke [--yes] [--nuke-clear-auth]
 # ================================================================
 set -euo pipefail
 
-DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/install-bootstrap/get-install-ai-os.sh"
+DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
 DEFAULT_RELEASE_REPO="GT-Edge-AI-Internal/gt-ai-os-release"
@@ -26,14 +32,16 @@ API_BASE_URL="${GT_AI_OS_GITHUB_API_BASE_URL:-https://api.github.com}"
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
-INSTALL_MODE=""
+COMMAND_MODE=""
 PRIVILEGED_REEXEC=0
+NUKE_YES=0
+NUKE_CLEAR_AUTH=0
 
 banner() {
   clear
   echo -e "${CYAN}${BOLD}"
   echo "  ╔══════════════════════════════════════════════╗"
-  echo "  ║     GT AI OS  —  Install Bootstrap           ║"
+  echo "  ║     GT AI OS  —  Operator CLI                ║"
   echo "  ╚══════════════════════════════════════════════╝"
   echo -e "${RESET}"
 }
@@ -45,45 +53,147 @@ die()  { echo -e "\n${RED}${BOLD}✖  ERROR: $*${RESET}\n" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Usage: $0 --interactive | --non-interactive [options]
+Usage: $0 [command-mode] [options]
 
-Modes (pick one; default is --interactive when omitted):
-  --interactive          Download operator scripts, run install-ai-os.sh wizard
-  --non-interactive      Full local-dev install with gt-ai-os-admin install --yes
+Run with no arguments for an interactive menu (Install, Update, Validate, Nuke).
+
+Command modes (optional — skip the menu when set):
+  --interactive              Install: download operator scripts, run install-ai-os.sh wizard
+  --non-interactive          Install: full local-dev bootstrap with gt-ai-os-admin install --yes
+  --validate                 Validate install, print bootstrap-creds, curl :3001/:3002
+  --upgrade-interactive      Update: sudo bash \${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh upgrade
+  --upgrade-non-interactive  Update: gt-ai-os-admin release install-admin-cli, update --yes, validate
+  --update-interactive       Alias for --upgrade-interactive
+  --update-non-interactive   Alias for --upgrade-non-interactive
+  --nuke                     Reset host (stop RKE2, unmount CSI, uninstall, wipe state)
 
 Shared options:
-  --help                 Show this help
-  --version <tag|latest> Release tag (non-interactive: required or prompted;
-                         interactive operator-scripts fetch default: ${DEFAULT_VERSION_INTERACTIVE})
-  --repo <owner/repo>    GitHub release repo (default: ${DEFAULT_RELEASE_REPO})
-  --github-token <pat>   Fine-grained PAT for ${DEFAULT_RELEASE_REPO}
-  --github-username <u>  GitHub login (auto-detected from token when omitted)
+  --help                     Show this help
+  --version <tag|latest>     Release tag (install/upgrade; prompted when missing)
+  --repo <owner/repo>        GitHub release repo (default: ${DEFAULT_RELEASE_REPO})
+  --github-token <pat>       Fine-grained PAT for ${DEFAULT_RELEASE_REPO}
+  --github-username <u>      GitHub login (auto-detected from token when omitted)
+  --namespace <name>         Kubernetes namespace (default: ${DEFAULT_NAMESPACE})
+  --operator-scripts-dir <d> Operator scripts dir (default: ${DEFAULT_OPERATOR_SCRIPTS_DIR})
 
-Interactive-only:
-  --install-dir <dir>    Extract operator scripts here (default: ${DEFAULT_INTERACTIVE_INSTALL_DIR})
+Install-only:
+  --install-dir <dir>        Extract operator scripts here (default: ${DEFAULT_INTERACTIVE_INSTALL_DIR})
+  --lan-ip <ip>              Static LAN IP for :3001 / :3002 (no https, no port)
 
-Non-interactive-only (prompted when flag/env missing):
-  --lan-ip <ip>          Static LAN IP for :3001 / :3002 (no https, no port)
-  --namespace <name>     Kubernetes namespace (default: ${DEFAULT_NAMESPACE})
+Validate-only:
+  --lan-ip <ip>              Static LAN IP (prompted when missing)
+
+Upgrade-interactive-only:
+  --namespace <name>         Prefill NAMESPACE / GT_AI_OS_NAMESPACE
+  --version <tag>            Prefill TO_VERSION / GT_AI_OS_UPGRADE_TO_VERSION
+
+Upgrade-non-interactive-only:
+  --version <tag>            Target release (required or prompted)
+  --namespace <name>         Target namespace (default: ${DEFAULT_NAMESPACE})
+
+Nuke-only:
+  --yes                      Skip typing YES confirmation
+  --nuke-clear-auth          Also remove /var/lib/gt-ai-os/admin
 
 Environment aliases:
   GITHUB_TOKEN / GT_AI_OS_GITHUB_TOKEN
   GITHUB_USERNAME
   VERSION / GT_AI_OS_RELEASE_VERSION
+  TO_VERSION / GT_AI_OS_UPGRADE_TO_VERSION
   LAN_IP / GT_AI_OS_LOCAL_EDGE_PUBLIC_HOST
   NAMESPACE / GT_AI_OS_NAMESPACE
   GT_AI_OS_INSTALL_DIR (interactive extract dir)
-  GT_AI_OS_OPERATOR_SCRIPTS_DIR (non-interactive persist dir; default: ${DEFAULT_OPERATOR_SCRIPTS_DIR})
+  GT_AI_OS_OPERATOR_SCRIPTS_DIR (default: ${DEFAULT_OPERATOR_SCRIPTS_DIR})
   GT_AI_OS_CNPG_ROLLOUT_TIMEOUT (ARM; default 20m in non-interactive)
 
 Examples:
+  $0
   $0 --interactive
   $0 --non-interactive --version v3.0.0-dev-1.8 --lan-ip 10.1.0.211
-  $0 --non-interactive   # prompts for any missing values
+  $0 --validate --namespace gt-ai-os-prod --lan-ip 10.1.0.211
+  $0 --update-interactive --namespace gt-ai-os-prod --version v3.0.0-dev-1.8
+  $0 --update-non-interactive --version v3.0.0-dev-1.8 --namespace gt-ai-os-prod
+  $0 --nuke --yes --nuke-clear-auth
 
-Published bootstrap URL:
+Published operator CLI URL:
   ${DEFAULT_RAW_URL}
 EOF
+}
+
+prompt_install_style() {
+  echo
+  echo -e "  ${BOLD}Install — choose style:${RESET}"
+  echo "    1) Interactive (wizard — recommended)"
+  echo "    2) Non-interactive (automation)"
+  echo
+  local sub=""
+  read -r -p "  -> " sub
+  case "$sub" in
+    1) COMMAND_MODE="interactive" ;;
+    2) COMMAND_MODE="non-interactive" ;;
+    *) die "Invalid choice: ${sub}" ;;
+  esac
+}
+
+prompt_upgrade_style() {
+  echo
+  echo -e "  ${BOLD}Update — choose style:${RESET}"
+  echo "    1) Interactive (prompts for namespace and release)"
+  echo "    2) Non-interactive (flags or prompts, then update --yes)"
+  echo
+  local sub=""
+  read -r -p "  -> " sub
+  case "$sub" in
+    1) COMMAND_MODE="upgrade-interactive" ;;
+    2) COMMAND_MODE="upgrade-non-interactive" ;;
+    *) die "Invalid choice: ${sub}" ;;
+  esac
+}
+
+prompt_command_mode() {
+  banner
+  echo -e "  ${BOLD}What do you want to do?${RESET}\n"
+  echo "    1) Install"
+  echo "    2) Update (upgrade release)"
+  echo "    3) Validate & sign in"
+  echo "    4) Nuke (reset host for reinstall)"
+  echo
+  echo "    h) Help"
+  echo "    q) Quit"
+  echo
+  local choice=""
+  while true; do
+    read -r -p "  -> " choice
+    case "$choice" in
+      1)
+        prompt_install_style
+        return 0
+        ;;
+      2)
+        prompt_upgrade_style
+        return 0
+        ;;
+      3)
+        COMMAND_MODE="validate"
+        return 0
+        ;;
+      4)
+        COMMAND_MODE="nuke"
+        return 0
+        ;;
+      h|H)
+        echo
+        usage
+        echo
+        ;;
+      q|Q)
+        exit 0
+        ;;
+      *)
+        warn "Enter 1, 2, 3, 4, h, or q"
+        ;;
+    esac
+  done
 }
 
 ask() {
@@ -112,8 +222,27 @@ check_deps() {
 
 check_deps_noninteractive() {
   check_deps
-  [[ ${EUID:-0} -eq 0 ]] || die "Non-interactive install must run as root (use sudo or allow the script to re-exec with sudo)."
+  [[ ${EUID:-0} -eq 0 ]] || die "This command must run as root (use sudo or allow the script to re-exec with sudo)."
   command -v tar >/dev/null 2>&1 || die "Required command not found: tar"
+}
+
+setup_admin_env() {
+  export GT_AI_OS_ADMIN_CONFIG_DIR="${GT_AI_OS_ADMIN_CONFIG_DIR:-/var/lib/gt-ai-os/admin}"
+  export PATH="/var/lib/rancher/rke2/bin:/usr/local/bin:${PATH}"
+  export KUBECONFIG="${KUBECONFIG:-/etc/rancher/rke2/rke2.yaml}"
+}
+
+run_admin_cli() {
+  setup_admin_env
+  if [[ ${EUID:-0} -eq 0 ]]; then
+    gt-ai-os-admin "$@"
+  else
+    sudo env \
+      GT_AI_OS_ADMIN_CONFIG_DIR="${GT_AI_OS_ADMIN_CONFIG_DIR}" \
+      KUBECONFIG="${KUBECONFIG}" \
+      PATH="${PATH}" \
+      gt-ai-os-admin "$@"
+  fi
 }
 
 github_api() {
@@ -180,6 +309,16 @@ collect_github_auth() {
   export GITHUB_USERNAME
 }
 
+ensure_github_auth_for_upgrade() {
+  setup_admin_env
+  if command -v gt-ai-os-admin >/dev/null 2>&1 && gt-ai-os-admin auth status --require-github &>/dev/null; then
+    ok "Using stored GitHub auth from ${GT_AI_OS_ADMIN_CONFIG_DIR}"
+    return 0
+  fi
+  collect_github_auth
+  verify_release_repo_access
+}
+
 verify_release_repo_access() {
   step "Verify GitHub access to ${RELEASE_REPO}"
   github_api --connect-timeout 30 --max-time 120 \
@@ -235,6 +374,35 @@ collect_non_interactive_inputs() {
   NAMESPACE="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-$DEFAULT_NAMESPACE}}"
   ask NAMESPACE "Kubernetes namespace" "$DEFAULT_NAMESPACE"
   export NAMESPACE GT_AI_OS_NAMESPACE="$NAMESPACE"
+}
+
+collect_validate_inputs() {
+  step "Validate settings"
+  info "Press Enter to accept [defaults] where shown."
+
+  NAMESPACE="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-$DEFAULT_NAMESPACE}}"
+  ask NAMESPACE "Kubernetes namespace" "$DEFAULT_NAMESPACE"
+  export NAMESPACE GT_AI_OS_NAMESPACE="$NAMESPACE"
+
+  LAN_IP="${LAN_IP:-${GT_AI_OS_LOCAL_EDGE_PUBLIC_HOST:-}}"
+  LAN_IP="$(normalize_lan_ip "$LAN_IP")"
+  ask LAN_IP "Server static LAN IP (browser address, no https, no :3001)" "$(default_lan_ip_hint)"
+  LAN_IP="$(normalize_lan_ip "$LAN_IP")"
+  validate_lan_ip "$LAN_IP"
+  export LAN_IP GT_AI_OS_LOCAL_EDGE_PUBLIC_HOST="$LAN_IP"
+}
+
+collect_upgrade_non_interactive_inputs() {
+  step "Non-interactive upgrade settings"
+  info "Press Enter to accept [defaults] where shown."
+
+  VERSION="${VERSION:-${GT_AI_OS_RELEASE_VERSION:-${TO_VERSION:-${GT_AI_OS_UPGRADE_TO_VERSION:-}}}}"
+  ask VERSION "GT AI OS release tag to upgrade to (example: v3.0.0-dev-1.8)" ""
+
+  NAMESPACE="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-$DEFAULT_NAMESPACE}}"
+  ask NAMESPACE "Kubernetes namespace" "$DEFAULT_NAMESPACE"
+  export NAMESPACE GT_AI_OS_NAMESPACE="$NAMESPACE"
+  export TO_VERSION="$VERSION" GT_AI_OS_UPGRADE_TO_VERSION="$VERSION"
 }
 
 resolve_latest_version_tag() {
@@ -446,6 +614,29 @@ maybe_arm_hint() {
   esac
 }
 
+run_validate_and_sign_in() {
+  command -v gt-ai-os-admin >/dev/null 2>&1 || die "gt-ai-os-admin not found. Run install first."
+  [[ -n "${NAMESPACE:-}" ]] || die "Namespace is required for validate."
+  [[ -n "${LAN_IP:-}" ]] || die "LAN IP is required for validate."
+
+  step "Validate install"
+  run_admin_cli validate --namespace "${NAMESPACE}"
+  run_admin_cli report --namespace "${NAMESPACE}"
+  echo
+  run_admin_cli bootstrap-creds --namespace "${NAMESPACE}"
+  echo
+
+  step "Check login endpoints"
+  curl -kfsS "https://${LAN_IP}:3001/login" >/dev/null && ok "Control Panel :3001 reachable" \
+    || die "Control Panel :3001 not reachable at https://${LAN_IP}:3001/login"
+  curl -kfsS "https://${LAN_IP}:3002/login" >/dev/null && ok "Tenant App :3002 reachable" \
+    || die "Tenant App :3002 not reachable at https://${LAN_IP}:3002/login"
+
+  echo
+  echo "Control Panel: https://${LAN_IP}:3001/login"
+  echo "Tenant App:    https://${LAN_IP}:3002/login"
+}
+
 run_interactive_installer() {
   step "Launch interactive installer"
   info "Running: sudo -E bash ./install-ai-os.sh"
@@ -459,10 +650,7 @@ run_interactive_installer() {
 
 run_non_interactive_install() {
   local tmpdir ops_extract ops_root admin_asset ops_asset
-  export GT_AI_OS_ADMIN_CONFIG_DIR="${GT_AI_OS_ADMIN_CONFIG_DIR:-/var/lib/gt-ai-os/admin}"
-  export PATH="/var/lib/rancher/rke2/bin:/usr/local/bin:${PATH}"
-  export KUBECONFIG="${KUBECONFIG:-/etc/rancher/rke2/rke2.yaml}"
-
+  setup_admin_env
   maybe_arm_hint
 
   step "Install OS packages and Helm (if needed)"
@@ -510,15 +698,98 @@ run_non_interactive_install() {
     --control-panel-public-url "https://${LAN_IP}:3001" \
     --tenant-public-url "https://${LAN_IP}:3002"
 
-  step "Validate install"
+  run_validate_and_sign_in
+  echo "Upgrades:      sudo bash ${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh upgrade"
+}
+
+run_upgrade_interactive() {
+  OPERATOR_SCRIPTS_DIR="${OPERATOR_SCRIPTS_DIR:-${GT_AI_OS_OPERATOR_SCRIPTS_DIR:-$DEFAULT_OPERATOR_SCRIPTS_DIR}}"
+  [[ -f "${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh" ]] || \
+    die "Operator scripts not found at ${OPERATOR_SCRIPTS_DIR}. Run install first."
+
+  VERSION="${VERSION:-${GT_AI_OS_RELEASE_VERSION:-${TO_VERSION:-${GT_AI_OS_UPGRADE_TO_VERSION:-}}}}"
+  NAMESPACE="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
+
+  if [[ -n "$NAMESPACE" ]]; then
+    export NAMESPACE GT_AI_OS_NAMESPACE="$NAMESPACE"
+  fi
+  if [[ -n "$VERSION" ]]; then
+    export TO_VERSION="$VERSION" GT_AI_OS_UPGRADE_TO_VERSION="$VERSION"
+  fi
+
+  step "Launch interactive upgrade"
+  info "Running: sudo bash ${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh upgrade"
+  sudo bash "${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh" upgrade
+}
+
+run_upgrade_non_interactive() {
+  setup_admin_env
+  VERSION="${VERSION:-${TO_VERSION:-${GT_AI_OS_UPGRADE_TO_VERSION:-}}}"
+  [[ -n "$VERSION" ]] || die "Release version is required for non-interactive upgrade"
+  NAMESPACE="${NAMESPACE:-$DEFAULT_NAMESPACE}"
+
+  command -v gt-ai-os-admin >/dev/null 2>&1 || die "gt-ai-os-admin not found. Run install first."
+
+  step "Install gt-ai-os-admin for ${VERSION}"
+  gt-ai-os-admin release install-admin-cli --version "${VERSION}"
+
+  step "Updating namespace '${NAMESPACE}' to ${VERSION}"
+  gt-ai-os-admin update --yes --namespace "${NAMESPACE}" --to "${VERSION}"
+
+  step "Validate upgrade"
   gt-ai-os-admin validate --namespace "${NAMESPACE}"
   gt-ai-os-admin report --namespace "${NAMESPACE}"
-  echo
-  gt-ai-os-admin bootstrap-creds --namespace "${NAMESPACE}"
-  echo
-  echo "Control Panel: https://${LAN_IP}:3001/login"
-  echo "Tenant App:    https://${LAN_IP}:3002/login"
-  echo "Upgrades:      sudo bash ${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh upgrade"
+  ok "Namespace '${NAMESPACE}' upgraded to ${VERSION}"
+}
+
+run_nuke() {
+  if [[ "$NUKE_YES" -eq 0 ]]; then
+    echo
+    echo -e "${RED}${BOLD}WARNING: This will completely remove RKE2 and GT AI OS from this host.${RESET}"
+    echo -e "Type ${BOLD}YES${RESET} to confirm:"
+    read -r _nuke_confirm
+    [[ "$_nuke_confirm" == "YES" ]] || die "Nuke aborted (confirmation not YES)."
+  fi
+
+  step "Nuke 1 — Stop RKE2 services"
+  systemctl stop rke2-server rke2-agent 2>/dev/null || true
+  systemctl disable rke2-server rke2-agent 2>/dev/null || true
+  /usr/local/bin/rke2-killall.sh 2>/dev/null || true
+  sleep 3
+  ok "RKE2 services stopped"
+
+  step "Nuke 2 — Unmount stale Longhorn CSI mounts"
+  mount | grep "driver.longhorn.io" | awk '{print $3}' | sort -r | while read -r m; do
+    umount -l "$m" 2>/dev/null || true
+  done
+  mount | grep /var/lib/kubelet | awk '{print $3}' | sort -r | while read -r m; do
+    umount -l "$m" 2>/dev/null || true
+  done
+  ok "CSI mounts cleaned"
+
+  step "Nuke 3 — Remove RKE2 and GT AI OS state"
+  [[ -x /usr/local/bin/rke2-uninstall.sh ]] && /usr/local/bin/rke2-uninstall.sh || true
+  [[ -x /usr/local/bin/rke2-agent-uninstall.sh ]] && /usr/local/bin/rke2-agent-uninstall.sh || true
+  rm -f /usr/local/bin/rke2 /usr/local/bin/rke2-server /usr/local/bin/rke2-agent \
+    /usr/local/bin/rke2-killall.sh /usr/local/bin/rke2-uninstall.sh \
+    /usr/local/bin/kubectl /usr/local/bin/crictl /usr/local/bin/ctr \
+    /usr/local/bin/gt-ai-os-admin /usr/local/bin/helm
+  rm -rf /var/lib/kubelet /var/lib/longhorn /var/lib/rancher /etc/rancher \
+    /run/k3s /run/flannel /etc/cni /opt/cni /var/lib/cni
+  systemctl daemon-reload
+  ok "RKE2 binaries and state removed"
+
+  if [[ "$NUKE_CLEAR_AUTH" -eq 1 ]]; then
+    step "Clear stored operator auth"
+    rm -rf /var/lib/gt-ai-os/admin
+    install -d -m 2775 -g sudo /var/lib/gt-ai-os/admin 2>/dev/null || install -d -m 0755 /var/lib/gt-ai-os/admin
+    ok "Cleared /var/lib/gt-ai-os/admin"
+  fi
+
+  if ! command -v rke2 >/dev/null 2>&1 && ! command -v gt-ai-os-admin >/dev/null 2>&1; then
+    ok "binaries gone (good)"
+  fi
+  ok "Nuke complete — host ready for fresh install"
 }
 
 reexec_non_interactive_as_root() {
@@ -546,9 +817,45 @@ reexec_non_interactive_as_root() {
     --github-username "$GITHUB_USERNAME"
 }
 
+reexec_upgrade_non_interactive_as_root() {
+  exec sudo -E \
+    GT_AI_OS_GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}" \
+    GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}" \
+    GITHUB_USERNAME="${GITHUB_USERNAME:-}" \
+    VERSION="${VERSION}" \
+    TO_VERSION="${TO_VERSION:-${VERSION}}" \
+    GT_AI_OS_UPGRADE_TO_VERSION="${GT_AI_OS_UPGRADE_TO_VERSION:-${VERSION}}" \
+    RELEASE_REPO="${RELEASE_REPO}" \
+    NAMESPACE="${NAMESPACE}" \
+    GT_AI_OS_NAMESPACE="${NAMESPACE}" \
+    OPERATOR_SCRIPTS_DIR="${OPERATOR_SCRIPTS_DIR}" \
+    GT_AI_OS_OPERATOR_SCRIPTS_DIR="${OPERATOR_SCRIPTS_DIR}" \
+    GT_AI_OS_GITHUB_API_BASE_URL="${API_BASE_URL}" \
+    "$0" \
+    --upgrade-non-interactive \
+    --privileged-reexec \
+    --version "$VERSION" \
+    --repo "$RELEASE_REPO" \
+    --namespace "$NAMESPACE" \
+    ${GITHUB_USERNAME:+--github-username "$GITHUB_USERNAME"}
+}
+
+reexec_nuke_as_root() {
+  exec sudo -E \
+    NUKE_YES="${NUKE_YES}" \
+    NUKE_CLEAR_AUTH="${NUKE_CLEAR_AUTH}" \
+    "$0" \
+    --nuke \
+    --privileged-reexec \
+    ${NUKE_YES:+--yes} \
+    ${NUKE_CLEAR_AUTH:+--nuke-clear-auth}
+}
+
 parse_args() {
-  INSTALL_MODE=""
+  COMMAND_MODE=""
   PRIVILEGED_REEXEC=0
+  NUKE_YES=0
+  NUKE_CLEAR_AUTH=0
   VERSION=""
   INSTALL_DIR="$DEFAULT_INTERACTIVE_INSTALL_DIR"
   OPERATOR_SCRIPTS_DIR="${GT_AI_OS_OPERATOR_SCRIPTS_DIR:-$DEFAULT_OPERATOR_SCRIPTS_DIR}"
@@ -565,17 +872,45 @@ parse_args() {
         exit 0
         ;;
       --interactive)
-        [[ -z "$INSTALL_MODE" ]] || die "Use only one of --interactive or --non-interactive"
-        INSTALL_MODE="interactive"
+        [[ -z "$COMMAND_MODE" ]] || die "Use only one command mode"
+        COMMAND_MODE="interactive"
         shift
         ;;
       --non-interactive)
-        [[ -z "$INSTALL_MODE" ]] || die "Use only one of --interactive or --non-interactive"
-        INSTALL_MODE="non-interactive"
+        [[ -z "$COMMAND_MODE" ]] || die "Use only one command mode"
+        COMMAND_MODE="non-interactive"
+        shift
+        ;;
+      --validate)
+        [[ -z "$COMMAND_MODE" ]] || die "Use only one command mode"
+        COMMAND_MODE="validate"
+        shift
+        ;;
+      --upgrade-interactive|--update-interactive)
+        [[ -z "$COMMAND_MODE" ]] || die "Use only one command mode"
+        COMMAND_MODE="upgrade-interactive"
+        shift
+        ;;
+      --upgrade-non-interactive|--update-non-interactive)
+        [[ -z "$COMMAND_MODE" ]] || die "Use only one command mode"
+        COMMAND_MODE="upgrade-non-interactive"
+        shift
+        ;;
+      --nuke)
+        [[ -z "$COMMAND_MODE" ]] || die "Use only one command mode"
+        COMMAND_MODE="nuke"
         shift
         ;;
       --privileged-reexec)
         PRIVILEGED_REEXEC=1
+        shift
+        ;;
+      --yes)
+        NUKE_YES=1
+        shift
+        ;;
+      --nuke-clear-auth)
+        NUKE_CLEAR_AUTH=1
         shift
         ;;
       --version)
@@ -624,52 +959,101 @@ parse_args() {
         ;;
     esac
   done
-
-  [[ -n "$INSTALL_MODE" ]] || INSTALL_MODE="interactive"
 }
 
 main() {
   parse_args "$@"
 
-  if [[ "$INSTALL_MODE" == "interactive" ]]; then
-    [[ "$PRIVILEGED_REEXEC" -eq 0 ]] || die "--privileged-reexec is internal only"
-    VERSION="${VERSION:-$DEFAULT_VERSION_INTERACTIVE}"
+  if [[ -z "$COMMAND_MODE" && "$PRIVILEGED_REEXEC" -eq 0 ]]; then
     check_deps
-    banner
-    echo -e "  ${BOLD}Interactive install${RESET} — downloads operator scripts, then starts ${BOLD}install-ai-os.sh${RESET}.\n"
-    info "Bootstrap URL: ${DEFAULT_RAW_URL}"
-    collect_github_auth
-    verify_release_repo_access
-    fetch_operator_scripts
-    maybe_arm_hint
-    run_interactive_installer
-    return 0
+    prompt_command_mode
   fi
 
-  # Non-interactive — collect inputs as user, then re-exec as root
-  if [[ "$PRIVILEGED_REEXEC" -eq 0 ]]; then
-    check_deps
-    banner
-    echo -e "  ${BOLD}Non-interactive install${RESET} — full local-dev bootstrap without the wizard.\n"
-    collect_github_auth
-    verify_release_repo_access
-    collect_non_interactive_inputs
-    resolve_latest_version_tag
-    if [[ ${EUID:-0} -ne 0 ]]; then
-      reexec_non_interactive_as_root
-    fi
-  fi
+  [[ -n "$COMMAND_MODE" ]] || die "No command selected (try --help)"
 
-  check_deps_noninteractive
-  [[ -n "$VERSION" ]] || die "Release version is required for non-interactive install"
-  LAN_IP="$(normalize_lan_ip "${LAN_IP:-}")"
-  validate_lan_ip "$LAN_IP"
-  NAMESPACE="${NAMESPACE:-$DEFAULT_NAMESPACE}"
-  GT_AI_OS_GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
-  [[ -n "$GT_AI_OS_GITHUB_TOKEN" && -n "$GITHUB_USERNAME" ]] || collect_github_auth
-  verify_release_repo_access
-  resolve_latest_version_tag
-  run_non_interactive_install
+  case "$COMMAND_MODE" in
+    interactive)
+      [[ "$PRIVILEGED_REEXEC" -eq 0 ]] || die "--privileged-reexec is internal only"
+      VERSION="${VERSION:-$DEFAULT_VERSION_INTERACTIVE}"
+      check_deps
+      banner
+      echo -e "  ${BOLD}Interactive install${RESET} — downloads operator scripts, then starts ${BOLD}install-ai-os.sh${RESET}.\n"
+      info "Bootstrap URL: ${DEFAULT_RAW_URL}"
+      collect_github_auth
+      verify_release_repo_access
+      fetch_operator_scripts
+      maybe_arm_hint
+      run_interactive_installer
+      collect_validate_inputs
+      run_validate_and_sign_in
+      ;;
+    non-interactive)
+      if [[ "$PRIVILEGED_REEXEC" -eq 0 ]]; then
+        check_deps
+        banner
+        echo -e "  ${BOLD}Non-interactive install${RESET} — full local-dev bootstrap without the wizard.\n"
+        collect_github_auth
+        verify_release_repo_access
+        collect_non_interactive_inputs
+        resolve_latest_version_tag
+        if [[ ${EUID:-0} -ne 0 ]]; then
+          reexec_non_interactive_as_root
+        fi
+      fi
+      check_deps_noninteractive
+      [[ -n "$VERSION" ]] || die "Release version is required for non-interactive install"
+      LAN_IP="$(normalize_lan_ip "${LAN_IP:-}")"
+      validate_lan_ip "$LAN_IP"
+      NAMESPACE="${NAMESPACE:-$DEFAULT_NAMESPACE}"
+      GT_AI_OS_GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
+      [[ -n "$GT_AI_OS_GITHUB_TOKEN" && -n "$GITHUB_USERNAME" ]] || collect_github_auth
+      verify_release_repo_access
+      resolve_latest_version_tag
+      run_non_interactive_install
+      ;;
+    validate)
+      [[ "$PRIVILEGED_REEXEC" -eq 0 ]] || die "--privileged-reexec is internal only"
+      check_deps
+      banner
+      echo -e "  ${BOLD}Validate${RESET} — post-install checks, bootstrap credentials, and login endpoints.\n"
+      collect_validate_inputs
+      run_validate_and_sign_in
+      ;;
+    upgrade-interactive)
+      [[ "$PRIVILEGED_REEXEC" -eq 0 ]] || die "--privileged-reexec is internal only"
+      check_deps
+      banner
+      echo -e "  ${BOLD}Interactive upgrade${RESET} — runs ${BOLD}manage-ai-os.sh upgrade${RESET}.\n"
+      run_upgrade_interactive
+      ;;
+    upgrade-non-interactive)
+      if [[ "$PRIVILEGED_REEXEC" -eq 0 ]]; then
+        check_deps
+        banner
+        echo -e "  ${BOLD}Non-interactive upgrade${RESET} — admin CLI refresh, update, validate.\n"
+        ensure_github_auth_for_upgrade
+        collect_upgrade_non_interactive_inputs
+        if [[ ${EUID:-0} -ne 0 ]]; then
+          reexec_upgrade_non_interactive_as_root
+        fi
+      fi
+      check_deps_noninteractive
+      run_upgrade_non_interactive
+      ;;
+    nuke)
+      if [[ "$PRIVILEGED_REEXEC" -eq 0 && ${EUID:-0} -ne 0 ]]; then
+        reexec_nuke_as_root
+      fi
+      [[ "$PRIVILEGED_REEXEC" -eq 1 || ${EUID:-0} -eq 0 ]] || die "Nuke must run as root"
+      check_deps_noninteractive
+      banner
+      echo -e "  ${BOLD}Nuke${RESET} — full host reset for a fresh install.\n"
+      run_nuke
+      ;;
+    *)
+      die "Unknown command mode: ${COMMAND_MODE}"
+      ;;
+  esac
 }
 
 main "$@"
