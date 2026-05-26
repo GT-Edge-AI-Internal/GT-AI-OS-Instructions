@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-split"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-split2"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -460,6 +460,30 @@ ops_dashboard_session_geometry() {
   printf '%s %s' "$w" "$h"
 }
 
+ops_dashboard_prepare_terminal() {
+  local geom w h
+  geom="$(ops_dashboard_session_geometry)"
+  w="${geom%% *}"
+  h="${geom##*}"
+  export LINES="$h" COLUMNS="$w"
+  if command -v stty >/dev/null 2>&1; then
+    stty rows "$h" cols "$w" 2>/dev/null || true
+  fi
+}
+
+ops_dashboard_split_right_pane() {
+  local session="$1" k9s_cmd="$2"
+  local pane_env="export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_OPERATOR_CLUSTER_SCOPE='${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}'; exec ${k9s_cmd}"
+  # tmux 3.4 (Ubuntu): -p prints "size missing"; prefer -l with percent, then plain split.
+  if tmux split-window -h -l '55%' -t "${session}:0" bash -lc "$pane_env" 2>/dev/null; then
+    return 0
+  fi
+  if tmux split-window -h -t "${session}:0" bash -lc "$pane_env" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+
 start_ops_dashboard_session() {
   local session="$1" left_cmd="$2" k9s_cmd="$3" work_runner="$4"
   local geom w h
@@ -473,10 +497,7 @@ start_ops_dashboard_session() {
     || return 1
   tmux set-option -t "$session" history-limit 50000 2>/dev/null || true
   tmux set-option -t "$session" remain-on-exit on 2>/dev/null || true
-  # tmux 3.4+: -p for split-window is gone; use -l with a percentage or "size missing" / split fails.
-  tmux split-window -h -l 55% -t "${session}:0" bash -lc \
-    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_OPERATOR_CLUSTER_SCOPE='${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}'; exec ${k9s_cmd}" \
-    || return 1
+  ops_dashboard_split_right_pane "$session" "$k9s_cmd" || return 1
   nohup bash -lc "exec ${work_runner}" >/dev/null 2>&1 &
   echo $! > "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
   tmux select-pane -t "${session}:0.0" 2>/dev/null || true
@@ -550,10 +571,12 @@ maybe_wrap_ops_dashboard() {
 
   local tmux_rc=0
   set +e
+  info "operator build: ${OPERATOR_SCRIPT_ID} (ops dashboard)"
   start_ops_dashboard_session "$session" "$left_cmd" "$k9s_cmd" "$work_runner"
   tmux_rc=$?
   if [[ "$tmux_rc" -eq 0 ]]; then
-    tmux attach-session -t "$session"
+    ops_dashboard_prepare_terminal
+    tmux attach-session -t "$session" 2>/dev/null
     tmux_rc=$?
   fi
   set -e
@@ -563,7 +586,7 @@ maybe_wrap_ops_dashboard() {
       rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
     fi
     tmux kill-session -t "$session" 2>/dev/null || true
-    warn "Ops dashboard could not start (tmux exit ${tmux_rc}) — continuing in plain mode"
+    warn "Ops dashboard could not start (tmux exit ${tmux_rc}, build ${OPERATOR_SCRIPT_ID}) — continuing in plain mode"
     return 0
   fi
   exit 0
