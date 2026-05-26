@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-geomfix"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-attachfix"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -480,15 +480,16 @@ ops_dashboard_session_geometry() {
 }
 
 ops_dashboard_split_right_pane() {
-  local session="$1" k9s_cmd="$2"
+  local session="$1" k9s_cmd="$2" err=""
   local pane_env="export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}' GT_AI_OS_OPERATOR_CLUSTER_SCOPE='${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}'; exec ${k9s_cmd}"
-  # tmux 3.4 (Ubuntu): -p prints "size missing"; prefer -l with percent, then plain split.
-  if tmux split-window -h -l '55%' -t "${session}:0" bash -lc "$pane_env" 2>/dev/null; then
+  # tmux 3.4 (Ubuntu): -p prints "size missing"; prefer -l with percent, then plain split, then second window.
+  err="$(tmux split-window -h -l '55%' -t "${session}:0" bash -lc "$pane_env" 2>&1)" && return 0
+  err="$(tmux split-window -h -t "${session}:0" bash -lc "$pane_env" 2>&1)" && return 0
+  err="$(tmux new-window -t "$session" -n k9s bash -lc "$pane_env" 2>&1)" && {
+    tmux select-window -t "${session}:0"
     return 0
-  fi
-  if tmux split-window -h -t "${session}:0" bash -lc "$pane_env" 2>/dev/null; then
-    return 0
-  fi
+  }
+  [[ -n "$err" ]] && printf '%s\n' "$err" >&2
   return 1
 }
 
@@ -577,19 +578,35 @@ maybe_wrap_ops_dashboard() {
   work_runner="${GT_AI_OS_OPERATOR_OPS_DIR}/work-run-$$.sh"
   write_ops_work_runner_script "$work_runner" "$work_body" 1
 
-  local tmux_rc=0
+  local tmux_rc=0 attach_err=""
   set +e
   info "operator build: ${OPERATOR_SCRIPT_ID} (ops dashboard)"
   start_ops_dashboard_session "$session" "$left_cmd" "$k9s_cmd" "$work_runner"
   tmux_rc=$?
   if [[ "$tmux_rc" -eq 0 ]]; then
-    tmux attach-session -t "$session" 2>/dev/null
+    if [[ -n "${TMUX:-}" ]]; then
+      ok "Ops dashboard session ${session} started (nested tmux — attach from outer session)"
+      info "Run: tmux attach -t ${session}"
+      exit 0
+    fi
+    attach_err="$(tmux attach-session -t "$session" 2>&1)"
     tmux_rc=$?
+    [[ "$tmux_rc" -ne 0 && -n "$attach_err" ]] && printf '%s\n' "$attach_err" >&2
   fi
   set -e
   if [[ "$tmux_rc" -ne 0 ]]; then
+    local work_pid=""
     if [[ -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" ]]; then
-      kill "$(cat "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null)" 2>/dev/null || true
+      work_pid="$(cat "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true)"
+    fi
+    if tmux has-session -t "$session" 2>/dev/null && [[ -n "$work_pid" ]] && kill -0 "$work_pid" 2>/dev/null; then
+      warn "Ops dashboard attach failed (tmux exit ${tmux_rc}, build ${OPERATOR_SCRIPT_ID}) — install continues in background"
+      info "Attach: tmux attach -t ${session}"
+      info "Log: tail -f ${GT_AI_OS_OPERATOR_WORK_LOG}"
+      exit 0
+    fi
+    if [[ -n "$work_pid" ]]; then
+      kill "$work_pid" 2>/dev/null || true
       rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
     fi
     tmux kill-session -t "$session" 2>/dev/null || true

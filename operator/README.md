@@ -9,6 +9,7 @@ Downloads the **latest** operator from GitHub and **replaces** any older **`./gt
 ```bash
 curl -fsSL "https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh" -o gt-ai-os-operator.sh
 chmod +x gt-ai-os-operator.sh
+grep -m1 '^OPERATOR_SCRIPT_ID=' gt-ai-os-operator.sh
 grep -qE 'new-session -d -s "\$session" -x' gt-ai-os-operator.sh && { echo "operator too old (ops dashboard height invalid bug) — contact GT"; exit 1; }
 sudo install -m 0755 gt-ai-os-operator.sh /usr/local/bin/gt-ai-os-operator
 gt-ai-os-operator
