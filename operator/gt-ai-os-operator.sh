@@ -38,6 +38,7 @@ COMMAND_MODE=""
 PRIVILEGED_REEXEC=0
 NUKE_YES=0
 NUKE_CLEAR_AUTH=0
+GT_AI_OS_OPERATOR_INSTALL_TMPDIR=""
 
 banner() {
   [[ -t 1 ]] && clear
@@ -446,8 +447,8 @@ collect_non_interactive_inputs() {
   validate_lan_ip "$LAN_IP"
   export LAN_IP GT_AI_OS_LOCAL_EDGE_PUBLIC_HOST="$LAN_IP"
 
-  VERSION="${VERSION:-${GT_AI_OS_RELEASE_VERSION:-}}"
-  ask VERSION "GT AI OS release tag to install (example: v3.0.0-dev-1.8)" ""
+  VERSION="${VERSION:-${GT_AI_OS_RELEASE_VERSION:-latest}}"
+  ask VERSION "GT AI OS release tag to install (Enter for latest published)" "latest"
 
   NAMESPACE="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-$DEFAULT_NAMESPACE}}"
   ask NAMESPACE "Kubernetes namespace" "$DEFAULT_NAMESPACE"
@@ -491,6 +492,29 @@ resolve_latest_version_tag() {
     | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))')"
   [[ -n "$VERSION" ]] || die "Could not resolve latest release tag."
   ok "Latest release: ${VERSION}"
+}
+
+verify_release_tag_published() {
+  [[ -n "${VERSION:-}" ]] || die "Release version is required."
+  [[ "$VERSION" == "latest" ]] && return 0
+  if github_api "${API_BASE_URL}/repos/${RELEASE_REPO}/releases/tags/${VERSION}" >/dev/null 2>&1; then
+    ok "Release tag found: ${VERSION}"
+    return 0
+  fi
+  local latest=""
+  latest="$(github_api "${API_BASE_URL}/repos/${RELEASE_REPO}/releases/latest" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' 2>/dev/null || true)"
+  if [[ -n "$latest" ]]; then
+    die "Release tag '${VERSION}' is not published on ${RELEASE_REPO}. Latest published: ${latest}. Use --version latest or --version ${latest}."
+  fi
+  die "Release tag '${VERSION}' is not published on ${RELEASE_REPO}. Check: gh release list --repo ${RELEASE_REPO}"
+}
+
+cleanup_operator_install_tmpdir() {
+  if [[ -n "${GT_AI_OS_OPERATOR_INSTALL_TMPDIR:-}" ]]; then
+    rm -rf "$GT_AI_OS_OPERATOR_INSTALL_TMPDIR"
+    GT_AI_OS_OPERATOR_INSTALL_TMPDIR=""
+  fi
 }
 
 fetch_operator_scripts() {
@@ -633,10 +657,13 @@ persist_operator_scripts_tree() {
 
 download_release_assets_by_tag() {
   local tmpdir="$1"
+  local assets_json py_err
   step "Download release ${VERSION} assets"
-  python3 - "$VERSION" "$tmpdir" "$RELEASE_REPO" "$PLATFORM" "$GT_AI_OS_GITHUB_TOKEN" "$API_BASE_URL" <<'PY'
+  py_err="$(mktemp)"
+  if ! assets_json="$(python3 - "$VERSION" "$tmpdir" "$RELEASE_REPO" "$PLATFORM" "$GT_AI_OS_GITHUB_TOKEN" "$API_BASE_URL" 2>"$py_err" <<'PY'
 import json
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -653,14 +680,21 @@ def request(url: str, accept: str = "application/vnd.github+json") -> bytes:
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
     req.add_header("User-Agent", "gt-ai-os-operator-cli")
-    with urllib.request.urlopen(req) as resp:
-        return resp.read()
+    try:
+        with urllib.request.urlopen(req) as resp:
+            return resp.read()
+    except urllib.error.HTTPError as err:
+        if err.code == 404:
+            raise SystemExit(
+                f"HTTP 404 for {url}. Release tag {version!r} or a release asset may not be published on {repo}."
+            ) from err
+        raise SystemExit(f"HTTP {err.code} for {url}: {err.reason}") from err
 
 def asset_url(release, want):
     for asset in release.get("assets", []):
         if asset.get("name") == want:
             return asset["url"]
-    raise SystemExit(f"missing release asset {want}")
+    raise SystemExit(f"missing release asset {want} on tag {release.get('tag_name', version)}")
 
 release = json.loads(
     request(
@@ -676,6 +710,15 @@ for asset_name in (admin_asset, ops_asset, "SHA256SUMS"):
     )
 print(json.dumps({"adminAsset": admin_asset, "opsAsset": ops_asset}))
 PY
+  )"; then
+    if [[ -s "$py_err" ]]; then
+      cat "$py_err" >&2
+    fi
+    rm -f "$py_err"
+    die "Could not download release ${VERSION} from ${RELEASE_REPO}. Use --version latest or a published tag (gh release list --repo ${RELEASE_REPO})."
+  fi
+  rm -f "$py_err"
+  printf '%s' "$assets_json"
 }
 
 verify_tarball_checksum() {
@@ -730,7 +773,7 @@ run_interactive_installer() {
 }
 
 run_non_interactive_install() {
-  local tmpdir ops_extract ops_root admin_asset ops_asset
+  local ops_extract ops_root admin_asset ops_asset
   setup_admin_env
   maybe_arm_hint
 
@@ -739,26 +782,26 @@ run_non_interactive_install() {
   apt-get install -y -qq ca-certificates curl git python3 tar apparmor apparmor-utils open-iscsi cryptsetup zstd
   command -v helm >/dev/null || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
-  tmpdir="$(mktemp -d)"
-  ops_extract="${tmpdir}/operator-scripts"
-  trap 'rm -rf "${tmpdir}"' EXIT
+  GT_AI_OS_OPERATOR_INSTALL_TMPDIR="$(mktemp -d)"
+  ops_extract="${GT_AI_OS_OPERATOR_INSTALL_TMPDIR}/operator-scripts"
+  trap cleanup_operator_install_tmpdir EXIT
 
   detect_platform
-  download_release_assets_by_tag "$tmpdir"
+  download_release_assets_by_tag "$GT_AI_OS_OPERATOR_INSTALL_TMPDIR"
   admin_asset="gt-ai-os-admin-${PLATFORM}-${VERSION}.tar.gz"
   ops_asset="gt-ai-os-operator-scripts-${VERSION}.tar.gz"
 
   step "Verify checksums"
-  verify_tarball_checksum "$tmpdir" "$admin_asset"
-  verify_tarball_checksum "$tmpdir" "$ops_asset"
+  verify_tarball_checksum "$GT_AI_OS_OPERATOR_INSTALL_TMPDIR" "$admin_asset"
+  verify_tarball_checksum "$GT_AI_OS_OPERATOR_INSTALL_TMPDIR" "$ops_asset"
 
   step "Install gt-ai-os-admin CLI"
-  tar -xzf "${tmpdir}/${admin_asset}" -C "${tmpdir}"
-  install -m 0755 "${tmpdir}/gt-ai-os-admin" /usr/local/bin/gt-ai-os-admin
+  tar -xzf "${GT_AI_OS_OPERATOR_INSTALL_TMPDIR}/${admin_asset}" -C "${GT_AI_OS_OPERATOR_INSTALL_TMPDIR}"
+  install -m 0755 "${GT_AI_OS_OPERATOR_INSTALL_TMPDIR}/gt-ai-os-admin" /usr/local/bin/gt-ai-os-admin
 
   step "Extract operator scripts"
   mkdir -p "${ops_extract}"
-  tar -xzf "${tmpdir}/${ops_asset}" -C "${ops_extract}"
+  tar -xzf "${GT_AI_OS_OPERATOR_INSTALL_TMPDIR}/${ops_asset}" -C "${ops_extract}"
   ops_root="$(resolve_ops_extract_root "${ops_extract}")"
   CNPG_VERSION="$(cat "${ops_root}/cnpg/VERSION")"
   [[ -f "${ops_root}/cnpg/cnpg-${CNPG_VERSION}.yaml" ]] || die "missing cnpg/cnpg-${CNPG_VERSION}.yaml"
@@ -1084,6 +1127,7 @@ main() {
         verify_release_repo_access
         collect_non_interactive_inputs
         resolve_latest_version_tag
+        verify_release_tag_published
         if [[ ${EUID:-0} -ne 0 ]]; then
           reexec_non_interactive_as_root
         fi
@@ -1097,6 +1141,7 @@ main() {
       [[ -n "$GT_AI_OS_GITHUB_TOKEN" && -n "$GITHUB_USERNAME" ]] || collect_github_auth
       verify_release_repo_access
       resolve_latest_version_tag
+      verify_release_tag_published
       run_non_interactive_install
       ;;
     validate)
