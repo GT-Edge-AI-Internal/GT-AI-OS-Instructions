@@ -22,12 +22,16 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/main/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-nuke2"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-two-pane"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
 DEFAULT_RELEASE_REPO="GT-Edge-AI-Internal/gt-ai-os-release"
 DEFAULT_NAMESPACE="gt-ai-os-prod"
+DEFAULT_GT_AI_OS_KUBECONFIG="/etc/rancher/rke2/rke2.yaml"
+GT_AI_OS_OPERATOR_OPS_DIR="/var/lib/gt-ai-os/operator-ops"
+DEFAULT_OPS_DASHBOARD_SESSION="gt-ai-os-ops"
+RKE2_BIN_DIR="/var/lib/rancher/rke2/bin"
 DEFAULT_VERSION_INTERACTIVE="latest"
 API_BASE_URL="${GT_AI_OS_GITHUB_API_BASE_URL:-https://api.github.com}"
 
@@ -36,9 +40,11 @@ CYAN='\033[0;36m'; BOLD='\033[1m'; DIM='\033[2m'; RESET='\033[0m'
 
 COMMAND_MODE=""
 PRIVILEGED_REEXEC=0
+OPS_DASHBOARD_REEXEC=0
 NUKE_YES=0
 NUKE_CLEAR_AUTH=0
 GT_AI_OS_OPERATOR_INSTALL_TMPDIR=""
+GT_AI_OS_OPERATOR_OPS_DASHBOARD="${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}"
 
 banner() {
   [[ -t 1 ]] && clear
@@ -48,11 +54,451 @@ banner() {
   echo "  ╚══════════════════════════════════════════════╝"
   echo -e "${RESET}"
 }
-step() { echo -e "\n${BOLD}${CYAN}▶  $*${RESET}"; }
+operator_publish_stage() {
+  local msg="$1"
+  [[ -n "${GT_AI_OS_OPERATOR_STAGE_FILE:-}" ]] || return 0
+  local stage_dir
+  stage_dir="$(dirname "${GT_AI_OS_OPERATOR_STAGE_FILE}")"
+  mkdir -p "${stage_dir}" 2>/dev/null || return 0
+  {
+    printf '%s\n' "$msg"
+    date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true
+  } > "${GT_AI_OS_OPERATOR_STAGE_FILE}.tmp" 2>/dev/null \
+    && mv -f "${GT_AI_OS_OPERATOR_STAGE_FILE}.tmp" "${GT_AI_OS_OPERATOR_STAGE_FILE}" 2>/dev/null \
+    || true
+  if [[ -n "${GT_AI_OS_OPERATOR_STAGE_LOG:-}" ]]; then
+    printf '%s  %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)" "$msg" \
+      >> "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null || true
+  fi
+}
+
+step() {
+  operator_publish_stage "$*"
+  echo -e "\n${BOLD}${CYAN}▶  $*${RESET}"
+}
 ok()   { echo -e "  ${GREEN}✔  $*${RESET}"; }
 warn() { echo -e "  ${YELLOW}⚠  $*${RESET}"; }
 info() { echo -e "  ${DIM}    $*${RESET}"; }
-die()  { echo -e "\n${RED}${BOLD}✖  ERROR: $*${RESET}\n" >&2; exit 1; }
+die() {
+  echo -e "\n${RED}${BOLD}✖  ERROR: $*${RESET}\n" >&2
+  operator_publish_stage "FAILED: $*"
+  exit 1
+}
+
+ops_dashboard_help_text() {
+  cat <<EOF
+Dashboard controls
+  Left pane — state log
+    s  summary (stage steps)
+    d  detailed (full install/update output)
+    Scroll: Ctrl-b then [  (q to exit scroll)
+  Right pane — k9s pods
+    n  GT namespace pods (default)
+    k  kube-system (Kubernetes server pods)
+    a  all namespaces
+    q  quit k9s, then pick another scope
+  tmux
+    Switch panes:     Ctrl-b arrow keys
+    Detach (keep):    Ctrl-b d
+    Reattach:         tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
+EOF
+}
+
+ops_dashboard_paths() {
+  GT_AI_OS_OPERATOR_STAGE_FILE="${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt"
+  GT_AI_OS_OPERATOR_STAGE_LOG="${GT_AI_OS_OPERATOR_OPS_DIR}/stage.log"
+  GT_AI_OS_OPERATOR_WORK_LOG="${GT_AI_OS_OPERATOR_OPS_DIR}/work.log"
+  GT_AI_OS_OPERATOR_LEFT_VIEW_MODE="${GT_AI_OS_OPERATOR_OPS_DIR}/left-view.mode"
+  GT_AI_OS_OPERATOR_CLUSTER_SCOPE="${GT_AI_OS_OPERATOR_OPS_DIR}/cluster-view.scope"
+  export GT_AI_OS_OPERATOR_STAGE_FILE GT_AI_OS_OPERATOR_STAGE_LOG GT_AI_OS_OPERATOR_WORK_LOG
+  export GT_AI_OS_OPERATOR_LEFT_VIEW_MODE GT_AI_OS_OPERATOR_CLUSTER_SCOPE
+}
+
+write_ops_work_runner_script() {
+  local runner="$1" work_body="$2" background="${3:-0}"
+  local help_text
+  help_text="$(ops_dashboard_help_text)"
+  mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
+  cat > "$runner" <<EOF
+#!/usr/bin/env bash
+set +e
+set +o pipefail
+export GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD=1
+export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}'
+export GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt'
+export GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_OPS_DIR}/stage.log'
+export GT_AI_OS_OPERATOR_WORK_LOG='${GT_AI_OS_OPERATOR_OPS_DIR}/work.log'
+export NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}'
+export GT_AI_OS_NAMESPACE='${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}'
+export VERSION='${VERSION:-}'
+export RELEASE_REPO='${RELEASE_REPO}'
+export LAN_IP='${LAN_IP:-}'
+export GT_AI_OS_LOCAL_EDGE_PUBLIC_HOST='${LAN_IP:-${GT_AI_OS_LOCAL_EDGE_PUBLIC_HOST:-}}'
+export GITHUB_USERNAME='${GITHUB_USERNAME:-}'
+export GT_AI_OS_GITHUB_TOKEN='${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}'
+export GITHUB_TOKEN='${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}'
+export OPERATOR_SCRIPTS_DIR='${OPERATOR_SCRIPTS_DIR:-}'
+export GT_AI_OS_OPERATOR_SCRIPTS_DIR='${OPERATOR_SCRIPTS_DIR:-${GT_AI_OS_OPERATOR_SCRIPTS_DIR:-}}'
+RED='${RED}'; GREEN='${GREEN}'; YELLOW='${YELLOW}'
+CYAN='${CYAN}'; BOLD='${BOLD}'; DIM='${DIM}'; RESET='${RESET}'
+exec >> "${GT_AI_OS_OPERATOR_OPS_DIR}/work.log" 2>&1
+__ops_rc=0
+${work_body}
+__ops_rc=\$?
+if [[ \$__ops_rc -eq 0 ]]; then
+  echo -e "\\n\${GREEN}\${BOLD}Install/update finished successfully.\${RESET}"
+  printf '%s\\n' "Complete" > "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt.tmp" 2>/dev/null \\
+    && mv -f "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt.tmp" "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt" 2>/dev/null || true
+  printf '%s  %s\\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "Complete" >> "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.log" 2>/dev/null || true
+else
+  echo -e "\\n\${RED}\${BOLD}Install/update failed (exit \$__ops_rc).\${RESET}"
+  printf '%s\\n' "FAILED (exit \$__ops_rc)" > "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt.tmp" 2>/dev/null \\
+    && mv -f "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt.tmp" "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt" 2>/dev/null || true
+  printf '%s  %s\\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "FAILED (exit \$__ops_rc)" >> "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.log" 2>/dev/null || true
+fi
+if [[ "${background}" != "1" ]]; then
+  echo
+  cat <<'OPS_HELP'
+${help_text}
+OPS_HELP
+  echo
+  echo "Press s/d in the left pane for summary vs detailed output. Scroll with Ctrl-b [."
+  exec bash --noprofile --norc
+fi
+exit "\$__ops_rc"
+EOF
+  chmod +x "$runner"
+}
+
+k9s_linux_asset_fragment() {
+  case "$(uname -m)" in
+    x86_64|amd64) printf '%s\n' 'Linux_amd64' ;;
+    aarch64|arm64) printf '%s\n' 'Linux_arm64' ;;
+    *) die "unsupported architecture for k9s: $(uname -m)" ;;
+  esac
+}
+
+ensure_k9s_installed() {
+  if command -v k9s >/dev/null 2>&1; then
+    return 0
+  fi
+  local fragment url
+  fragment="$(k9s_linux_asset_fragment)"
+  url="$(curl -fsSL https://api.github.com/repos/derailed/k9s/releases/latest \
+    | python3 -c "
+import json,sys
+frag=sys.argv[1]
+d=json.load(sys.stdin)
+for a in d.get('assets',[]):
+    if frag in a['name'] and a['name'].endswith('.tar.gz'):
+        print(a['browser_download_url']); break
+" "$fragment" 2>/dev/null || true)"
+  if [[ -z "${url:-}" ]]; then
+    warn "Could not resolve k9s download URL"
+    return 1
+  fi
+  if [[ ${EUID:-0} -eq 0 ]]; then
+    curl -fsSL "$url" | tar -xzf - -C /usr/local/bin k9s 2>/dev/null \
+      && chmod +x /usr/local/bin/k9s \
+      && ok "k9s installed" \
+      && return 0
+  elif sudo curl -fsSL "$url" | sudo tar -xzf - -C /usr/local/bin k9s 2>/dev/null \
+    && sudo chmod +x /usr/local/bin/k9s; then
+    ok "k9s installed"
+    return 0
+  fi
+  warn "Could not install k9s"
+  return 1
+}
+
+gt_ai_os_cluster_env() {
+  export KUBECONFIG="${KUBECONFIG:-${DEFAULT_GT_AI_OS_KUBECONFIG}}"
+  export PATH="${RKE2_BIN_DIR}:/usr/local/bin:${PATH}"
+}
+
+write_gt_ai_os_k9s_config() {
+  local config_dir="/var/lib/gt-ai-os/k9s"
+  if [[ ${EUID:-0} -eq 0 ]]; then
+    install -d -m 0755 "$config_dir"
+  else
+    sudo install -d -m 0755 "$config_dir" 2>/dev/null || mkdir -p "$config_dir" 2>/dev/null || true
+  fi
+  local config_path="${config_dir}/config.yaml"
+  if [[ ${EUID:-0} -eq 0 ]]; then
+    cat > "$config_path" <<'EOF'
+k9s:
+  refreshRate: 2
+  ui:
+    enableMouse: false
+  view:
+    active: pods
+EOF
+  else
+    sudo tee "$config_path" >/dev/null <<'EOF' || return 0
+k9s:
+  refreshRate: 2
+  ui:
+    enableMouse: false
+  view:
+    active: pods
+EOF
+  fi
+  export K9S_CONFIG_DIR="$config_dir"
+}
+
+run_gt_ai_os_k9s() {
+  gt_ai_os_cluster_env
+  write_gt_ai_os_k9s_config
+  ensure_k9s_installed || die "k9s is not installed and could not be downloaded"
+  local ns="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
+  ops_dashboard_paths
+  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+  run_ops_k9s_pane "$ns"
+}
+
+ops_cluster_api_ready() {
+  gt_ai_os_cluster_env
+  kubectl cluster-info >/dev/null 2>&1
+}
+
+ops_cluster_scope_label() {
+  local scope="$1" ns="$2"
+  case "$scope" in
+    kube-system) printf '%s' "kube-system (Kubernetes server pods)" ;;
+    all) printf '%s' "all namespaces" ;;
+    *) printf '%s' "namespace ${ns}" ;;
+  esac
+}
+
+ops_k9s_launch_for_scope() {
+  local scope="$1" ns="$2"
+  gt_ai_os_cluster_env
+  write_gt_ai_os_k9s_config
+  local -a args=()
+  case "$scope" in
+    kube-system) args+=(-n kube-system) ;;
+    all) args+=(-A) ;;
+    *)
+      [[ -n "$ns" ]] && args+=(-n "$ns")
+      ;;
+  esac
+  if k9s "${args[@]}" --command pods 2>/dev/null; then
+    return 0
+  fi
+  warn "k9s unavailable — kubectl pods snapshot"
+  case "$scope" in
+    kube-system) kubectl get pods -n kube-system -o wide ;;
+    all) kubectl get pods -A -o wide ;;
+    *) kubectl get pods -n "$ns" -o wide 2>/dev/null || kubectl get pods -A -o wide ;;
+  esac
+  echo
+  read -r -p "Press Enter to return to scope controls..." _
+}
+
+run_ops_k9s_pane() {
+  local ns="${1:-${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}}"
+  ops_dashboard_paths
+  ensure_k9s_installed || {
+    warn "k9s unavailable — install tmux/k9s or use left-pane detailed log"
+    while true; do sleep 3600; done
+  }
+  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+
+  while true; do
+    local scope
+    scope="$(cat "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || echo namespace)"
+    if [[ -t 1 ]]; then
+      clear 2>/dev/null || true
+    fi
+    echo -e "${CYAN}${BOLD}GT AI OS — cluster pods${RESET}"
+    echo -e "${DIM}Scope: $(ops_cluster_scope_label "$scope" "$ns")${RESET}"
+    echo
+    if ! ops_cluster_api_ready; then
+      echo "Waiting for Kubernetes API..."
+      echo -e "${DIM}Controls: n=namespace  k=kube-system  a=all${RESET}"
+      read -t 3 -n 1 key 2>/dev/null || true
+      case "${key:-}" in
+        n|N) printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+        k|K) printf '%s\n' "kube-system" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+        a|A) printf '%s\n' "all" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+      esac
+      continue
+    fi
+    echo -e "${DIM}Launching k9s pods view. Press q in k9s to change scope.${RESET}"
+    echo -e "${DIM}Before launch: n=namespace  k=kube-system  a=all${RESET}"
+    read -t 5 -n 1 key 2>/dev/null || true
+    case "${key:-}" in
+      n|N) printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"; scope=namespace ;;
+      k|K) printf '%s\n' "kube-system" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"; scope=kube-system ;;
+      a|A) printf '%s\n' "all" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"; scope=all ;;
+    esac
+    scope="$(cat "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || echo namespace)"
+    ops_k9s_launch_for_scope "$scope" "$ns"
+    if [[ -t 1 ]]; then
+      clear 2>/dev/null || true
+    fi
+    echo -e "${CYAN}${BOLD}Change pod scope${RESET}"
+    echo "  n) GT namespace (${ns:-default})"
+    echo "  k) kube-system (Kubernetes server pods)"
+    echo "  a) all namespaces"
+    echo
+    local choice=""
+    read -r -p "Scope [n/k/a]: " choice
+    case "$choice" in
+      k|K|kube-system) printf '%s\n' "kube-system" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+      a|A|all) printf '%s\n' "all" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+      n|N|namespace|"") printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+      *) warn "Unknown scope: ${choice}" ;;
+    esac
+  done
+}
+
+run_ops_state_log_pane() {
+  ops_dashboard_paths
+  mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
+  touch "${GT_AI_OS_OPERATOR_STAGE_LOG}" "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
+  printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || true
+
+  while true; do
+    local mode scope work_pid work_done=""
+    mode="$(cat "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || echo summary)"
+    if [[ -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" ]]; then
+      work_pid="$(cat "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true)"
+      if [[ -n "$work_pid" ]] && ! kill -0 "$work_pid" 2>/dev/null; then
+        work_done=" (install/update finished — scroll with Ctrl-b [)"
+      fi
+    fi
+    if [[ -t 1 ]]; then
+      clear 2>/dev/null || true
+    fi
+    echo -e "${CYAN}${BOLD}GT AI OS — state log${RESET}  ${DIM}[${mode}]${work_done}${RESET}"
+    echo -e "${DIM}s=summary  d=detailed  h=help${RESET}"
+    echo
+    case "$mode" in
+      detailed|detail|d)
+        if [[ -s "${GT_AI_OS_OPERATOR_WORK_LOG}" ]]; then
+          tail -n 100 "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null
+        else
+          echo "(waiting for install/update output...)"
+        fi
+        ;;
+      *)
+        if [[ -s "${GT_AI_OS_OPERATOR_STAGE_LOG}" ]]; then
+          tail -n 50 "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null
+        elif [[ -s "${GT_AI_OS_OPERATOR_STAGE_FILE}" ]]; then
+          cat "${GT_AI_OS_OPERATOR_STAGE_FILE}" 2>/dev/null
+        else
+          echo "(waiting for install/update steps...)"
+        fi
+        ;;
+    esac
+    echo
+    echo -e "${DIM}────────────────────────────────────────${RESET}"
+    ops_dashboard_help_text
+    read -t 2 -n 1 key 2>/dev/null || continue
+    case "${key:-}" in
+      s|S) printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" ;;
+      d|D) printf '%s\n' "detailed" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" ;;
+      h|H)
+        if [[ -t 1 ]]; then clear 2>/dev/null || true; fi
+        ops_dashboard_help_text
+        read -r -p "Press Enter..." _
+        ;;
+    esac
+  done
+}
+
+run_ops_stage_pane() {
+  run_ops_state_log_pane
+}
+
+ensure_tmux_for_ops_dashboard() {
+  command -v tmux >/dev/null 2>&1 && return 0
+  [[ ${EUID:-0} -eq 0 ]] || return 1
+  apt-get update -qq
+  apt-get install -y -qq tmux
+  command -v tmux >/dev/null 2>&1
+}
+
+build_ops_dashboard_work_cmd() {
+  local script_path="$1"
+  local ns="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
+  case "${COMMAND_MODE:-}" in
+    non-interactive)
+      printf '%s --ops-dashboard-reexec --non-interactive --privileged-reexec --version %q --repo %q --lan-ip %q --namespace %q --github-username %q' \
+        "$script_path" "${VERSION}" "${RELEASE_REPO}" "${LAN_IP}" "${ns}" "${GITHUB_USERNAME}"
+      ;;
+    upgrade-non-interactive)
+      printf '%s --ops-dashboard-reexec --upgrade-non-interactive --privileged-reexec --version %q --repo %q --namespace %q' \
+        "$script_path" "${VERSION}" "${RELEASE_REPO}" "${ns}"
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+maybe_wrap_ops_dashboard() {
+  local work_override="${1:-}"
+  [[ "${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}" == "1" ]] || return 0
+  [[ "${GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD:-}" == "1" || "$OPS_DASHBOARD_REEXEC" -eq 1 ]] && return 0
+  [[ -t 1 ]] || {
+    warn "Not a TTY — ops dashboard disabled; continuing in plain mode"
+    return 0
+  }
+  if ! command -v tmux >/dev/null 2>&1; then
+    if ! ensure_tmux_for_ops_dashboard; then
+      warn "tmux unavailable — ops dashboard disabled; continuing in plain mode"
+      return 0
+    fi
+  fi
+
+  local script_path session left_cmd k9s_cmd work_body work_runner ns
+  script_path="$(resolve_script_path)"
+  session="${GT_AI_OS_OPS_DASHBOARD_SESSION:-${DEFAULT_OPS_DASHBOARD_SESSION}}"
+  ns="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
+
+  mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
+  ops_dashboard_paths
+  : > "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null || true
+  : > "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
+  rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true
+  printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || true
+  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+  operator_publish_stage "Starting ${COMMAND_MODE}..."
+
+  left_cmd="${script_path} --internal-state-log-pane"
+  k9s_cmd="${script_path} --internal-k9s-pane"
+  if [[ -n "$ns" ]]; then
+    k9s_cmd+=" --namespace ${ns}"
+  fi
+
+  if [[ -n "$work_override" ]]; then
+    work_body="$work_override"
+  elif work_cmd="$(build_ops_dashboard_work_cmd "$script_path")"; then
+    work_body="${work_cmd}"
+  else
+    return 0
+  fi
+
+  work_runner="${GT_AI_OS_OPERATOR_OPS_DIR}/work-run-$$.sh"
+  write_ops_work_runner_script "$work_runner" "$work_body" 1
+
+  tmux has-session -t "$session" 2>/dev/null && tmux kill-session -t "$session" 2>/dev/null || true
+
+  tmux new-session -d -s "$session" -x 220 -y 60 bash -lc \
+    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_WORK_LOG='${GT_AI_OS_OPERATOR_WORK_LOG}' GT_AI_OS_OPERATOR_LEFT_VIEW_MODE='${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}'; exec ${left_cmd}"
+  tmux set-option -t "$session" history-limit 50000
+  tmux set-option -t "$session" remain-on-exit on
+  tmux split-window -h -t "${session}:0" -p 55 bash -lc \
+    "export GT_AI_OS_OPERATOR_OPS_DIR='${GT_AI_OS_OPERATOR_OPS_DIR}' NAMESPACE='${ns}' GT_AI_OS_NAMESPACE='${ns}' GT_AI_OS_OPERATOR_CLUSTER_SCOPE='${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}'; exec ${k9s_cmd}"
+  nohup bash -lc "exec ${work_runner}" >/dev/null 2>&1 &
+  echo $! > "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
+  tmux select-pane -t "${session}:0.0"
+  tmux display-message -t "$session" "GT AI OS ops dashboard — left: s=summary d=detailed | right: n/k/a pod scope"
+  tmux attach-session -t "$session"
+  exit 0
+}
 
 # Nuke teardown must never abort on empty grep, read EOF, or benign umount failures (set -euo pipefail).
 unmount_stale_mounts() {
@@ -94,9 +540,11 @@ Command modes (optional — skip the menu when set):
   --update-interactive       Alias for --upgrade-interactive
   --update-non-interactive   Alias for --upgrade-non-interactive
   --nuke                     Reset host (stop RKE2, unmount CSI, uninstall, wipe state)
+  --k9s                      Open k9s against the GT AI OS RKE2 cluster (OOB kubeconfig)
 
 Shared options:
   --help                     Show this help
+  --no-ops-dashboard         Disable tmux ops dashboard during install/update
   --version <tag|latest>     Release tag (install/upgrade; prompted when missing)
   --repo <owner/repo>        GitHub release repo (default: ${DEFAULT_RELEASE_REPO})
   --github-token <pat>       Fine-grained PAT for ${DEFAULT_RELEASE_REPO}
@@ -133,6 +581,16 @@ Environment aliases:
   GT_AI_OS_INSTALL_DIR (interactive extract dir)
   GT_AI_OS_OPERATOR_SCRIPTS_DIR (default: ${DEFAULT_OPERATOR_SCRIPTS_DIR})
   GT_AI_OS_CNPG_ROLLOUT_TIMEOUT (ARM; default 20m in non-interactive)
+  GT_AI_OS_OPERATOR_OPS_DASHBOARD (default 1; set 0 to disable tmux dashboard)
+  GT_AI_OS_OPERATOR_STAGE_FILE (current stage; under ${GT_AI_OS_OPERATOR_OPS_DIR})
+  GT_AI_OS_OPERATOR_STAGE_LOG (append-only stage summary log)
+  GT_AI_OS_OPERATOR_WORK_LOG (full install/update command output)
+
+Ops dashboard (install/update on a TTY):
+  Two-pane tmux layout: state log (left), k9s pods (right). Install/update runs in the background.
+  Left pane: s=summary stage log (default), d=detailed command output. Scroll with Ctrl-b [.
+  Right pane: k9s pods — n=GT namespace (default), k=kube-system server pods, a=all namespaces.
+  On failure the dashboard stays open for troubleshooting. Detach: Ctrl-b d — reattach: tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
 
 Examples:
   $0
@@ -142,6 +600,7 @@ Examples:
   $0 --update-interactive --namespace gt-ai-os-prod --version v3.0.0-dev-1.8
   $0 --update-non-interactive --version v3.0.0-dev-1.8 --namespace gt-ai-os-prod
   $0 --nuke --yes --nuke-clear-auth
+  $0 --k9s --namespace gt-ai-os-prod
 
 Published operator CLI URL:
   ${DEFAULT_RAW_URL}
@@ -185,6 +644,7 @@ prompt_command_mode() {
   echo "    2) Update (upgrade release)"
   echo "    3) Validate & sign in"
   echo "    4) Nuke (reset host for reinstall)"
+  echo "    5) Cluster view (k9s)"
   echo
   echo "    h) Help"
   echo "    q) Quit"
@@ -209,6 +669,10 @@ prompt_command_mode() {
         COMMAND_MODE="nuke"
         return 0
         ;;
+      5)
+        COMMAND_MODE="k9s"
+        return 0
+        ;;
       h|H)
         echo
         usage
@@ -218,7 +682,7 @@ prompt_command_mode() {
         exit 0
         ;;
       *)
-        warn "Enter 1, 2, 3, 4, h, or q"
+        warn "Enter 1, 2, 3, 4, 5, h, or q"
         ;;
     esac
   done
@@ -762,6 +1226,8 @@ run_validate_and_sign_in() {
 }
 
 run_interactive_installer() {
+  ops_dashboard_paths
+  maybe_wrap_ops_dashboard "cd '${INSTALL_DIR}' && export GITHUB_TOKEN='${GT_AI_OS_GITHUB_TOKEN}' GT_AI_OS_GITHUB_TOKEN='${GT_AI_OS_GITHUB_TOKEN}' GITHUB_USERNAME='${GITHUB_USERNAME}' GT_AI_OS_INSTALL_FROM_BOOTSTRAP=1 GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD=1 && sudo -E bash ./install-ai-os.sh"
   step "Launch interactive installer"
   info "Running: sudo -E bash ./install-ai-os.sh"
   info "Install directory: ${INSTALL_DIR}"
@@ -769,17 +1235,19 @@ run_interactive_installer() {
   export GITHUB_TOKEN="$GT_AI_OS_GITHUB_TOKEN"
   export GT_AI_OS_GITHUB_TOKEN GITHUB_USERNAME
   export GT_AI_OS_INSTALL_FROM_BOOTSTRAP=1
+  ops_dashboard_paths
   sudo -E bash ./install-ai-os.sh
 }
 
 run_non_interactive_install() {
+  maybe_wrap_ops_dashboard
   local ops_extract ops_root admin_asset ops_asset
   setup_admin_env
   maybe_arm_hint
 
   step "Install OS packages and Helm (if needed)"
   apt-get update -qq
-  apt-get install -y -qq ca-certificates curl git python3 tar apparmor apparmor-utils open-iscsi cryptsetup zstd
+  apt-get install -y -qq ca-certificates curl git python3 tar apparmor apparmor-utils open-iscsi cryptsetup zstd tmux
   command -v helm >/dev/null || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
 
   GT_AI_OS_OPERATOR_INSTALL_TMPDIR="$(mktemp -d)"
@@ -841,12 +1309,17 @@ run_upgrade_interactive() {
     export TO_VERSION="$VERSION" GT_AI_OS_UPGRADE_TO_VERSION="$VERSION"
   fi
 
+  ops_dashboard_paths
+  maybe_wrap_ops_dashboard "export GT_AI_OS_OPERATOR_STAGE_FILE='${GT_AI_OS_OPERATOR_STAGE_FILE}' GT_AI_OS_OPERATOR_STAGE_LOG='${GT_AI_OS_OPERATOR_STAGE_LOG}' GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD=1 NAMESPACE='${NAMESPACE:-}' GT_AI_OS_NAMESPACE='${NAMESPACE:-}' TO_VERSION='${TO_VERSION:-${VERSION:-}}' GT_AI_OS_UPGRADE_TO_VERSION='${GT_AI_OS_UPGRADE_TO_VERSION:-${VERSION:-}}' && sudo -E bash '${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh' upgrade"
+
   step "Launch interactive upgrade"
   info "Running: sudo bash ${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh upgrade"
-  sudo bash "${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh" upgrade
+  ops_dashboard_paths
+  sudo -E bash "${OPERATOR_SCRIPTS_DIR}/manage-ai-os.sh" upgrade
 }
 
 run_upgrade_non_interactive() {
+  maybe_wrap_ops_dashboard
   setup_admin_env
   VERSION="${VERSION:-${TO_VERSION:-${GT_AI_OS_UPGRADE_TO_VERSION:-}}}"
   [[ -n "$VERSION" ]] || die "Release version is required for non-interactive upgrade"
@@ -977,6 +1450,7 @@ reexec_nuke_as_root() {
 parse_args() {
   COMMAND_MODE=""
   PRIVILEGED_REEXEC=0
+  OPS_DASHBOARD_REEXEC=0
   NUKE_YES=0
   NUKE_CLEAR_AUTH=0
   VERSION=""
@@ -987,6 +1461,7 @@ parse_args() {
   NAMESPACE="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
   GT_AI_OS_GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}"
   GITHUB_USERNAME="${GITHUB_USERNAME:-}"
+  GT_AI_OS_OPERATOR_OPS_DASHBOARD="${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}"
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -1024,9 +1499,46 @@ parse_args() {
         COMMAND_MODE="nuke"
         shift
         ;;
+      --k9s)
+        [[ -z "$COMMAND_MODE" ]] || die "Use only one command mode"
+        COMMAND_MODE="k9s"
+        shift
+        ;;
       --privileged-reexec)
         PRIVILEGED_REEXEC=1
         shift
+        ;;
+      --ops-dashboard-reexec)
+        OPS_DASHBOARD_REEXEC=1
+        GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD=1
+        export GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD
+        shift
+        ;;
+      --no-ops-dashboard)
+        GT_AI_OS_OPERATOR_OPS_DASHBOARD=0
+        shift
+        ;;
+      --internal-stage-pane|--internal-state-log-pane)
+        run_ops_state_log_pane
+        exit 0
+        ;;
+      --internal-k9s-pane)
+        shift
+        while [[ $# -gt 0 ]]; do
+          case "$1" in
+            --namespace)
+              [[ $# -ge 2 ]] || die "--namespace requires a value"
+              NAMESPACE="$2"
+              export NAMESPACE GT_AI_OS_NAMESPACE="$NAMESPACE"
+              shift 2
+              ;;
+            *)
+              shift
+              ;;
+          esac
+        done
+        run_ops_k9s_pane
+        exit 0
         ;;
       --yes)
         NUKE_YES=1
@@ -1087,13 +1599,22 @@ parse_args() {
 main() {
   local arg skip_system_install=0
   for arg in "$@"; do
-    [[ "$arg" == "--privileged-reexec" ]] && skip_system_install=1
+    case "$arg" in
+      --privileged-reexec|--ops-dashboard-reexec|--internal-stage-pane|--internal-state-log-pane|--internal-k9s-pane)
+        skip_system_install=1
+        ;;
+    esac
   done
   if [[ "$skip_system_install" -eq 0 ]]; then
     ensure_operator_system_command
   fi
 
   parse_args "$@"
+
+  if [[ "$OPS_DASHBOARD_REEXEC" -eq 1 ]]; then
+    export GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD=1
+    export GT_AI_OS_OPERATOR_STAGE_FILE="${GT_AI_OS_OPERATOR_STAGE_FILE:-${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt}"
+  fi
 
   if [[ -z "$COMMAND_MODE" && "$PRIVILEGED_REEXEC" -eq 0 ]]; then
     check_deps
@@ -1119,7 +1640,7 @@ main() {
       run_validate_and_sign_in
       ;;
     non-interactive)
-      if [[ "$PRIVILEGED_REEXEC" -eq 0 ]]; then
+      if [[ "$PRIVILEGED_REEXEC" -eq 0 && "$OPS_DASHBOARD_REEXEC" -eq 0 ]]; then
         check_deps
         banner
         echo -e "  ${BOLD}Non-interactive install${RESET} — full local-dev bootstrap without the wizard.\n"
@@ -1160,7 +1681,7 @@ main() {
       run_upgrade_interactive
       ;;
     upgrade-non-interactive)
-      if [[ "$PRIVILEGED_REEXEC" -eq 0 ]]; then
+      if [[ "$PRIVILEGED_REEXEC" -eq 0 && "$OPS_DASHBOARD_REEXEC" -eq 0 ]]; then
         check_deps
         banner
         echo -e "  ${BOLD}Non-interactive upgrade${RESET} — admin CLI refresh, update, validate.\n"
@@ -1183,6 +1704,10 @@ main() {
       banner
       echo -e "  ${BOLD}Nuke${RESET} — full host reset for a fresh install.\n"
       run_nuke
+      ;;
+    k9s)
+      [[ "$PRIVILEGED_REEXEC" -eq 0 ]] || die "--privileged-reexec is internal only"
+      run_gt_ai_os_k9s
       ;;
     *)
       die "Unknown command mode: ${COMMAND_MODE}"
