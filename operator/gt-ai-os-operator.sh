@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-preserve-config"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-scope-write"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -128,12 +128,31 @@ ops_dashboard_render_header() {
 ops_dashboard_install_tmux_keys() {
   local session="$1" ops_dir="$2"
   local help_file="${ops_dir}/dashboard-help.txt"
+  local scope_setter="${ops_dir}/set-cluster-scope.sh"
+  local view_setter="${ops_dir}/set-left-view-mode.sh"
   ops_dashboard_help_text > "$help_file" 2>/dev/null || true
-  tmux bind-key -n s run-shell "printf 'summary\\n' > '${ops_dir}/left-view.mode'" 2>/dev/null || true
-  tmux bind-key -n d run-shell "printf 'detailed\\n' > '${ops_dir}/left-view.mode'" 2>/dev/null || true
-  tmux bind-key -n n run-shell "printf 'namespace\\n' > '${ops_dir}/cluster-view.scope'" 2>/dev/null || true
-  tmux bind-key -n k run-shell "printf 'kube-system\\n' > '${ops_dir}/cluster-view.scope'" 2>/dev/null || true
-  tmux bind-key -n a run-shell "printf 'all\\n' > '${ops_dir}/cluster-view.scope'" 2>/dev/null || true
+  cat > "$scope_setter" <<EOF
+#!/usr/bin/env bash
+scope="\${1:-namespace}"
+target='${ops_dir}/cluster-view.scope'
+if printf '%s\\n' "\$scope" > "\$target" 2>/dev/null; then exit 0; fi
+printf '%s\\n' "\$scope" | sudo tee "\$target" >/dev/null
+sudo chmod g+rw "\$target" 2>/dev/null || true
+EOF
+  cat > "$view_setter" <<EOF
+#!/usr/bin/env bash
+mode="\${1:-summary}"
+target='${ops_dir}/left-view.mode'
+if printf '%s\\n' "\$mode" > "\$target" 2>/dev/null; then exit 0; fi
+printf '%s\\n' "\$mode" | sudo tee "\$target" >/dev/null
+sudo chmod g+rw "\$target" 2>/dev/null || true
+EOF
+  chmod 755 "$scope_setter" "$view_setter" 2>/dev/null || true
+  tmux bind-key -n s run-shell "'${view_setter}' summary" 2>/dev/null || true
+  tmux bind-key -n d run-shell "'${view_setter}' detailed" 2>/dev/null || true
+  tmux bind-key -n n run-shell "'${scope_setter}' namespace" 2>/dev/null || true
+  tmux bind-key -n k run-shell "'${scope_setter}' kube-system" 2>/dev/null || true
+  tmux bind-key -n a run-shell "'${scope_setter}' all" 2>/dev/null || true
   if tmux display-popup -h >/dev/null 2>&1; then
     tmux bind-key -n h display-popup -E -h 22 -w 78 -t "$session" "cat '${help_file}'; echo; read -r -p 'Press Enter to close help...' _" 2>/dev/null || true
   else
@@ -162,42 +181,82 @@ ops_dashboard_kubectl_pods() {
   kubectl get pods "${args[@]}" -o wide 2>&1 | tail -n "$max_lines"
 }
 
+ops_dashboard_repair_ops_dir_permissions() {
+  local ops_dir="$1" run_group="${2:-}"
+  [[ -d "$ops_dir" ]] || return 1
+  [[ -n "$run_group" ]] || run_group="$(id -gn 2>/dev/null || true)"
+
+  if [[ ${EUID:-0} -eq 0 ]]; then
+    chmod 2775 "$ops_dir" 2>/dev/null || chmod 0775 "$ops_dir" 2>/dev/null || true
+    if [[ -n "${SUDO_USER:-}" ]] && id -u "$SUDO_USER" &>/dev/null; then
+      run_group="$(id -gn "$SUDO_USER" 2>/dev/null || echo "$run_group")"
+      chown root:"$run_group" "$ops_dir" 2>/dev/null || true
+    fi
+    find "$ops_dir" -maxdepth 1 -type f -exec chmod g+rw {} + 2>/dev/null || true
+    return 0
+  fi
+
+  sudo chmod 2775 "$ops_dir" 2>/dev/null \
+    || sudo chmod 0775 "$ops_dir" 2>/dev/null || true
+  if [[ -n "$run_group" ]]; then
+    sudo chown root:"$run_group" "$ops_dir" 2>/dev/null || true
+    sudo chgrp -R "$run_group" "$ops_dir" 2>/dev/null || true
+  fi
+  sudo find "$ops_dir" -maxdepth 1 -type f -exec chmod g+rw {} + 2>/dev/null || true
+  return 0
+}
+
+ops_dashboard_write_state_file() {
+  local path="$1" value="$2"
+  [[ -n "$path" ]] || return 1
+  if printf '%s\n' "$value" > "$path" 2>/dev/null; then
+    return 0
+  fi
+  if [[ ${EUID:-0} -ne 0 ]]; then
+    printf '%s\n' "$value" | sudo tee "$path" >/dev/null 2>&1 && {
+      sudo chmod g+rw "$path" 2>/dev/null || true
+      return 0
+    }
+    sudo rm -f "$path" 2>/dev/null || true
+    printf '%s\n' "$value" | sudo tee "$path" >/dev/null 2>&1 && {
+      sudo chmod 0664 "$path" 2>/dev/null || true
+      [[ -n "$(id -gn 2>/dev/null || true)" ]] && sudo chgrp "$(id -gn)" "$path" 2>/dev/null || true
+      return 0
+    }
+  fi
+  return 1
+}
+
 ensure_operator_ops_dir() {
   local lib_dir="/var/lib/gt-ai-os"
   local ops_dir="/var/lib/gt-ai-os/operator-ops"
   local run_group=""
+  local user_ops_dir="${HOME}/.local/state/gt-ai-os/operator-ops"
 
   if [[ ${EUID:-0} -eq 0 ]]; then
     install -d -m 0755 "$lib_dir"
     install -d -m 0775 "$ops_dir"
+    run_group=""
     if [[ -n "${SUDO_USER:-}" ]] && id -u "$SUDO_USER" &>/dev/null; then
       run_group="$(id -gn "$SUDO_USER" 2>/dev/null || true)"
-      [[ -n "$run_group" ]] && chown root:"$run_group" "$ops_dir" 2>/dev/null || true
     fi
-    chmod 0775 "$ops_dir" 2>/dev/null || true
+    ops_dashboard_repair_ops_dir_permissions "$ops_dir" "$run_group"
     GT_AI_OS_OPERATOR_OPS_DIR="$ops_dir"
     return 0
   fi
 
   run_group="$(id -gn 2>/dev/null || true)"
-  if [[ -d "$ops_dir" && -w "$ops_dir" ]]; then
-    GT_AI_OS_OPERATOR_OPS_DIR="$ops_dir"
-    return 0
-  fi
-
-  if [[ -d "$ops_dir" && ! -w "$ops_dir" ]]; then
-    if sudo install -d -m 0775 -o root -g "${run_group:-root}" "$ops_dir" 2>/dev/null \
-      || sudo chmod 0775 "$ops_dir" 2>/dev/null; then
-      sudo chgrp "${run_group}" "$ops_dir" 2>/dev/null || true
-      sudo chmod -R g+rwX "$ops_dir" 2>/dev/null || true
-    fi
-    if [[ -d "$ops_dir" && -w "$ops_dir" ]]; then
+  if [[ -d "$ops_dir" ]]; then
+    ops_dashboard_repair_ops_dir_permissions "$ops_dir" "$run_group"
+    if ops_dashboard_write_state_file "${ops_dir}/.write-test.$$" "ok"; then
+      rm -f "${ops_dir}/.write-test.$$" 2>/dev/null || sudo rm -f "${ops_dir}/.write-test.$$" 2>/dev/null || true
       GT_AI_OS_OPERATOR_OPS_DIR="$ops_dir"
       return 0
     fi
+    rm -f "${ops_dir}/.write-test.$$" 2>/dev/null || sudo rm -f "${ops_dir}/.write-test.$$" 2>/dev/null || true
   fi
 
-  GT_AI_OS_OPERATOR_OPS_DIR="${HOME}/.local/state/gt-ai-os/operator-ops"
+  GT_AI_OS_OPERATOR_OPS_DIR="$user_ops_dir"
   mkdir -p "$GT_AI_OS_OPERATOR_OPS_DIR" 2>/dev/null \
     || die "Cannot create operator state directory under ${GT_AI_OS_OPERATOR_OPS_DIR}"
 }
@@ -207,7 +266,7 @@ ops_dashboard_init_cluster_scope() {
   ensure_operator_ops_dir
   ops_dashboard_paths
   if [[ ! -f "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ]]; then
-    printf '%s\n' "$default" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" \
+    ops_dashboard_write_state_file "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" "$default" \
       || die "Cannot write ${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"
   fi
 }
@@ -217,7 +276,7 @@ ops_dashboard_init_left_view_mode() {
   ensure_operator_ops_dir
   ops_dashboard_paths
   if [[ ! -f "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" ]]; then
-    printf '%s\n' "$default" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" \
+    ops_dashboard_write_state_file "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" "$default" \
       || die "Cannot write ${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}"
   fi
 }
@@ -247,15 +306,15 @@ ops_dashboard_set_cluster_scope() {
   local scope="$1"
   ensure_operator_ops_dir
   ops_dashboard_paths
-  printf '%s\n' "$scope" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" \
-    || die "Cannot write ${GT_AI_OS_OPERATOR_CLUSTER_SCOPE} (try: sudo chmod 0775 ${GT_AI_OS_OPERATOR_OPS_DIR})"
+  ops_dashboard_write_state_file "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" "$scope" \
+    || die "Cannot write ${GT_AI_OS_OPERATOR_CLUSTER_SCOPE} (try: sudo chmod -R g+rw ${GT_AI_OS_OPERATOR_OPS_DIR})"
 }
 
 ops_dashboard_set_left_view_mode() {
   local mode="$1"
   ensure_operator_ops_dir
   ops_dashboard_paths
-  printf '%s\n' "$mode" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" \
+  ops_dashboard_write_state_file "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" "$mode" \
     || die "Cannot write ${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}"
 }
 
