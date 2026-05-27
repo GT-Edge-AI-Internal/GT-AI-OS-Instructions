@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-unified-keys"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-auto-finish"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -166,10 +166,95 @@ ops_dashboard_paths() {
   GT_AI_OS_OPERATOR_STAGE_FILE="${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt"
   GT_AI_OS_OPERATOR_STAGE_LOG="${GT_AI_OS_OPERATOR_OPS_DIR}/stage.log"
   GT_AI_OS_OPERATOR_WORK_LOG="${GT_AI_OS_OPERATOR_OPS_DIR}/work.log"
+  GT_AI_OS_OPERATOR_WORK_EXIT="${GT_AI_OS_OPERATOR_OPS_DIR}/work.exit"
   GT_AI_OS_OPERATOR_LEFT_VIEW_MODE="${GT_AI_OS_OPERATOR_OPS_DIR}/left-view.mode"
   GT_AI_OS_OPERATOR_CLUSTER_SCOPE="${GT_AI_OS_OPERATOR_OPS_DIR}/cluster-view.scope"
   export GT_AI_OS_OPERATOR_STAGE_FILE GT_AI_OS_OPERATOR_STAGE_LOG GT_AI_OS_OPERATOR_WORK_LOG
-  export GT_AI_OS_OPERATOR_LEFT_VIEW_MODE GT_AI_OS_OPERATOR_CLUSTER_SCOPE
+  export GT_AI_OS_OPERATOR_WORK_EXIT GT_AI_OS_OPERATOR_LEFT_VIEW_MODE GT_AI_OS_OPERATOR_CLUSTER_SCOPE
+}
+
+ops_dashboard_work_exit_code() {
+  local rc=1
+  if [[ -f "${GT_AI_OS_OPERATOR_WORK_EXIT}" ]]; then
+    rc="$(tr -dc '0-9' < "${GT_AI_OS_OPERATOR_WORK_EXIT}" 2>/dev/null || echo 1)"
+  fi
+  [[ -n "$rc" ]] || rc=1
+  printf '%s' "$rc"
+}
+
+ops_dashboard_work_still_running() {
+  local wp=""
+  [[ -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" ]] || return 1
+  wp="$(cat "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true)"
+  [[ -n "$wp" ]] && kill -0 "$wp" 2>/dev/null
+}
+
+ops_dashboard_attach_until_work_done() {
+  local session="$1" attach_pid="" wp=""
+  tmux attach-session -t "$session" 2>/dev/null &
+  attach_pid=$!
+  while kill -0 "$attach_pid" 2>/dev/null; do
+    if [[ -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" ]]; then
+      wp="$(cat "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true)"
+      if [[ -n "$wp" ]] && ! kill -0 "$wp" 2>/dev/null; then
+        sleep 1
+        tmux display-message -t "$session" -d 2000 "Install/update finished — closing dashboard..." 2>/dev/null || true
+        sleep 1
+        tmux kill-session -t "$session" 2>/dev/null || true
+        wait "$attach_pid" 2>/dev/null || true
+        return 0
+      fi
+    fi
+    sleep 1
+  done
+  wait "$attach_pid" 2>/dev/null || true
+  return 0
+}
+
+ops_dashboard_present_post_install_results() {
+  local rc
+  rc="$(ops_dashboard_work_exit_code)"
+  echo
+  if [[ "$rc" -eq 0 ]]; then
+    ok "Install/update finished successfully"
+    setup_admin_env 2>/dev/null || true
+    case "${COMMAND_MODE:-}" in
+      non-interactive)
+        run_validate_and_sign_in
+        echo "Upgrades:      sudo bash ${OPERATOR_SCRIPTS_DIR:-${GT_AI_OS_OPERATOR_SCRIPTS_DIR:-$DEFAULT_OPERATOR_SCRIPTS_DIR}}/manage-ai-os.sh upgrade"
+        ;;
+      interactive)
+        collect_validate_inputs
+        run_validate_and_sign_in
+        ;;
+      upgrade-non-interactive)
+        command -v gt-ai-os-admin >/dev/null 2>&1 || die "gt-ai-os-admin not found after upgrade."
+        step "Validate upgrade"
+        run_admin_cli validate --namespace "${NAMESPACE}"
+        run_admin_cli report --namespace "${NAMESPACE}"
+        ok "Namespace '${NAMESPACE}' upgraded to ${VERSION}"
+        ;;
+      upgrade-interactive)
+        command -v gt-ai-os-admin >/dev/null 2>&1 || die "gt-ai-os-admin not found after upgrade."
+        step "Validate upgrade"
+        run_admin_cli validate --namespace "${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
+        run_admin_cli report --namespace "${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
+        ok "Upgrade complete"
+        ;;
+      *)
+        collect_validate_inputs
+        run_validate_and_sign_in
+        ;;
+    esac
+    return 0
+  fi
+  warn "Install/update failed (exit ${rc})"
+  info "Detailed log: ${GT_AI_OS_OPERATOR_WORK_LOG}"
+  if [[ -s "${GT_AI_OS_OPERATOR_WORK_LOG}" ]]; then
+    echo
+    tail -n 40 "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
+  fi
+  return "$rc"
 }
 
 write_ops_work_runner_script() {
@@ -214,6 +299,8 @@ else
     && mv -f "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt.tmp" "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt" 2>/dev/null || true
   printf '%s  %s\\n' "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "FAILED (exit \$__ops_rc)" >> "${GT_AI_OS_OPERATOR_OPS_DIR}/stage.log" 2>/dev/null || true
 fi
+  printf '%s\\n' "\$__ops_rc" > "${GT_AI_OS_OPERATOR_OPS_DIR}/work.exit" 2>/dev/null || true
+  rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true
 if [[ "${background}" != "1" ]]; then
   echo
   cat <<'OPS_HELP'
@@ -625,7 +712,7 @@ maybe_wrap_ops_dashboard() {
   ops_dashboard_paths
   : > "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null || true
   : > "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
-  rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true
+  rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" "${GT_AI_OS_OPERATOR_WORK_EXIT}" 2>/dev/null || true
   printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || true
   printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
   operator_publish_stage "Starting ${COMMAND_MODE}..."
@@ -647,7 +734,7 @@ maybe_wrap_ops_dashboard() {
   work_runner="${GT_AI_OS_OPERATOR_OPS_DIR}/work-run-$$.sh"
   write_ops_work_runner_script "$work_runner" "$work_body" 1
 
-  local tmux_rc=0 attach_err=""
+  local tmux_rc=0 post_rc=0
   set +e
   info "operator build: ${OPERATOR_SCRIPT_ID} (ops dashboard)"
   start_ops_dashboard_session "$session" "$left_cmd" "$k9s_cmd" "$work_runner"
@@ -658,9 +745,20 @@ maybe_wrap_ops_dashboard() {
       info "Run: tmux attach -t ${session}"
       exit 0
     fi
-    attach_err="$(tmux attach-session -t "$session" 2>&1)"
-    tmux_rc=$?
-    [[ "$tmux_rc" -ne 0 && -n "$attach_err" ]] && printf '%s\n' "$attach_err" >&2
+    ops_dashboard_attach_until_work_done "$session"
+    if ops_dashboard_work_still_running; then
+      info "Install/update still running in background."
+      info "Attach: tmux attach -t ${session}"
+      info "Log: tail -f ${GT_AI_OS_OPERATOR_WORK_LOG}"
+      exit 0
+    fi
+    if [[ -t 1 ]]; then
+      clear 2>/dev/null || true
+    fi
+    banner
+    ops_dashboard_present_post_install_results
+    post_rc=$?
+    exit "$post_rc"
   fi
   set -e
   if [[ "$tmux_rc" -ne 0 ]]; then
@@ -682,7 +780,6 @@ maybe_wrap_ops_dashboard() {
     warn "Ops dashboard could not start (tmux exit ${tmux_rc}, build ${OPERATOR_SCRIPT_ID}) — continuing in plain mode"
     return 0
   fi
-  exit 0
 }
 
 # Nuke teardown must never abort on empty grep, read EOF, or benign umount failures (set -euo pipefail).
@@ -786,7 +883,8 @@ Environment aliases:
 Ops dashboard (install/update on a TTY):
   Two-pane tmux layout: state log (left), cluster pods (right). Install/update runs in the background.
   Keys work from either pane (no Ctrl-b prefix): s=summary, d=detailed, n/k/a=pod scope, h=help popup.
-  Scroll log history: Ctrl-b then [. Detach: Ctrl-b d — reattach: tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
+  When install/update finishes, the dashboard closes and bootstrap credentials plus login URLs print here.
+  Scroll log history while the dashboard is open: Ctrl-b then [. Detach early: Ctrl-b d — reattach: tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
   Full interactive k9s: menu option 5 or --k9s
 
 Examples:
