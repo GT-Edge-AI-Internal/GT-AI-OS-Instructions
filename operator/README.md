@@ -56,10 +56,3 @@ Disable dashboard: `GT_AI_OS_OPERATOR_OPS_DASHBOARD=0` or `--no-ops-dashboard`.
 
 The operator CLI is **separate** from GT AI OS release tarballs. It downloads **`gt-ai-os-admin`** and **`gt-ai-os-operator-scripts`** for the release you choose (for example **`latest`** → currently **`v3.0.0-dev-1.7`**). The ops dashboard, k9s wrapper, and detailed install log work with any published release that includes those assets.
 
-## Full runbook
-
-[GT3 Install — local network](https://github.com/GT-Edge-AI-Internal/gt-ai-os/blob/dev/gt-ai-os/docs/operations/GT3-INSTALL-LOCAL-DEV-RUNBOOK.md)
-
-## Source of truth
-
-Developed in **`gt-ai-os/scripts/gt-ai-os-operator.sh`**. Sync with **`scripts/sync-gt-ai-os-operator-to-instructions.sh`**.
