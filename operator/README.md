@@ -9,13 +9,9 @@ Downloads the **latest** operator from GitHub and **replaces** any older **`./gt
 ```bash
 curl -fsSL "https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh" -o gt-ai-os-operator.sh
 chmod +x gt-ai-os-operator.sh
-grep -m1 '^OPERATOR_SCRIPT_ID=' gt-ai-os-operator.sh
-grep -qE 'new-session -d -s "\$session" -x' gt-ai-os-operator.sh && { echo "operator too old (ops dashboard height invalid bug) — contact GT"; exit 1; }
 sudo install -m 0755 gt-ai-os-operator.sh /usr/local/bin/gt-ai-os-operator
 gt-ai-os-operator
 ```
-
-Uses git tag **`operator-latest`** (not **`main`**) so GitHub raw CDN serves the current build. Current build ID: **`gt-ai-os-operator-2026-05-26-tmux34-geomfix`**.
 
 Re-run this block before **Install**, **Update**, or **Nuke** whenever GT publishes an operator fix.
 
@@ -30,12 +26,14 @@ gt-ai-os-operator --help
 
 On a normal terminal with **tmux**, install and update open a two-pane dashboard:
 
-| Pane | Content | Controls |
+| Pane | Content | Sticky header controls |
 | --- | --- | --- |
-| **Left** | State log (summary or detailed output) | **`s`** summary · **`d`** detailed · scroll **Ctrl-b [** |
-| **Right** | **k9s** pods view | **`n`** GT namespace · **`k`** kube-system · **`a`** all · **`q`** in k9s to change scope |
+| **Left** | State log (summary or detailed output) | **GT AI OS — state log** · **s/d/n/k/a/h** |
+| **Right** | Cluster pods (auto-refresh) | **GT AI OS — cluster pods** · **n/k/a** scope |
 
-Install/update runs in the background. On failure the dashboard stays open for troubleshooting. Detach: **Ctrl-b d** · Reattach: `tmux attach -t gt-ai-os-ops`.
+**s/d/n/k/a/h** work from **either pane** (no Ctrl-b prefix). **h** opens the help popup. Scroll log history: **Ctrl-b [**. Detach: **Ctrl-b d** · Reattach: `tmux attach -t gt-ai-os-ops`.
+
+Full interactive **k9s**: menu **5** or **`--k9s`**.
 
 Disable dashboard: `GT_AI_OS_OPERATOR_OPS_DASHBOARD=0` or `--no-ops-dashboard`.
 

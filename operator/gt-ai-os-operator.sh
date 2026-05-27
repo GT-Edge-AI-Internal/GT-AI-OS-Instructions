@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-tmux34-attachfix"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-unified-keys"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -87,21 +87,79 @@ die() {
 
 ops_dashboard_help_text() {
   cat <<EOF
-Dashboard controls
-  Left pane — state log
-    s  summary (stage steps)
-    d  detailed (full install/update output)
-    Scroll: Ctrl-b then [  (q to exit scroll)
-  Right pane — k9s pods
-    n  GT namespace pods (default)
-    k  kube-system (Kubernetes server pods)
-    a  all namespaces
-    q  quit k9s, then pick another scope
-  tmux
-    Switch panes:     Ctrl-b arrow keys
-    Detach (keep):    Ctrl-b d
-    Reattach:         tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
+GT AI OS ops dashboard — controls (work from either pane, no Ctrl-b prefix)
+
+  State log
+    s   summary (stage steps)
+    d   detailed (full install/update output)
+
+  Cluster pods
+    n   GT namespace (default)
+    k   kube-system (Kubernetes server pods)
+    a   all namespaces
+
+  Other
+    h   show this help
+    Scroll log history: Ctrl-b then [   (q to exit scroll)
+    Detach (install keeps running): Ctrl-b d
+    Reattach: tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
 EOF
+}
+
+ops_dashboard_tty_lines() {
+  local lines=24
+  if [[ -t 1 ]] && command -v tput >/dev/null 2>&1; then
+    lines="$(tput lines 2>/dev/null)" || lines=24
+  fi
+  [[ -z "$lines" || "$lines" -lt 10 ]] && lines=24
+  printf '%s' "$lines"
+}
+
+ops_dashboard_render_header() {
+  local title="$1" controls="$2" status="${3:-}"
+  if [[ -t 1 ]]; then
+    printf '\033[H\033[J'
+  fi
+  echo -e "${CYAN}${BOLD}${title}${RESET}${status}"
+  echo -e "${DIM}${controls}${RESET}"
+  echo -e "${DIM}$(printf '%.0s─' {1..76})${RESET}"
+}
+
+ops_dashboard_install_tmux_keys() {
+  local session="$1" ops_dir="$2"
+  local help_file="${ops_dir}/dashboard-help.txt"
+  ops_dashboard_help_text > "$help_file" 2>/dev/null || true
+  tmux bind-key -n s run-shell "printf 'summary\\n' > '${ops_dir}/left-view.mode'" 2>/dev/null || true
+  tmux bind-key -n d run-shell "printf 'detailed\\n' > '${ops_dir}/left-view.mode'" 2>/dev/null || true
+  tmux bind-key -n n run-shell "printf 'namespace\\n' > '${ops_dir}/cluster-view.scope'" 2>/dev/null || true
+  tmux bind-key -n k run-shell "printf 'kube-system\\n' > '${ops_dir}/cluster-view.scope'" 2>/dev/null || true
+  tmux bind-key -n a run-shell "printf 'all\\n' > '${ops_dir}/cluster-view.scope'" 2>/dev/null || true
+  if tmux display-popup -h >/dev/null 2>&1; then
+    tmux bind-key -n h display-popup -E -h 22 -w 78 -t "$session" "cat '${help_file}'; echo; read -r -p 'Press Enter to close help...' _" 2>/dev/null || true
+  else
+    tmux bind-key -n h run-shell "tmux display-message -t '${session}' \"\$(cat '${help_file}')\"" 2>/dev/null || true
+  fi
+}
+
+ops_dashboard_kubectl_pods() {
+  local scope="$1" ns="$2" max_lines="$3"
+  local -a args=()
+  case "$scope" in
+    kube-system) args=(-n kube-system) ;;
+    all) args=(-A) ;;
+    *)
+      if [[ -n "$ns" ]]; then
+        args=(-n "$ns")
+      else
+        args=(-A)
+      fi
+      ;;
+  esac
+  if ! ops_cluster_api_ready; then
+    echo "Waiting for Kubernetes API..."
+    return 0
+  fi
+  kubectl get pods "${args[@]}" -o wide 2>&1 | tail -n "$max_lines"
 }
 
 ops_dashboard_paths() {
@@ -253,7 +311,7 @@ run_gt_ai_os_k9s() {
   local ns="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
   ops_dashboard_paths
   printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
-  run_ops_k9s_pane "$ns"
+  run_interactive_k9s_loop "$ns"
 }
 
 ops_cluster_api_ready() {
@@ -295,13 +353,10 @@ ops_k9s_launch_for_scope() {
   read -r -p "Press Enter to return to scope controls..." _
 }
 
-run_ops_k9s_pane() {
+run_interactive_k9s_loop() {
   local ns="${1:-${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}}"
   ops_dashboard_paths
-  ensure_k9s_installed || {
-    warn "k9s unavailable — install tmux/k9s or use left-pane detailed log"
-    while true; do sleep 3600; done
-  }
+  ensure_k9s_installed || die "k9s is not installed and could not be downloaded"
   printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
 
   while true; do
@@ -310,7 +365,7 @@ run_ops_k9s_pane() {
     if [[ -t 1 ]]; then
       clear 2>/dev/null || true
     fi
-    echo -e "${CYAN}${BOLD}GT AI OS — cluster pods${RESET}"
+    echo -e "${CYAN}${BOLD}GT AI OS — cluster pods (k9s)${RESET}"
     echo -e "${DIM}Scope: $(ops_cluster_scope_label "$scope" "$ns")${RESET}"
     echo
     if ! ops_cluster_api_ready; then
@@ -353,58 +408,71 @@ run_ops_k9s_pane() {
   done
 }
 
+run_ops_k9s_pane() {
+  local ns="${1:-${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}}"
+  local refresh_secs=3 lines body_lines scope scope_label
+  ops_dashboard_paths
+  gt_ai_os_cluster_env
+  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+
+  while true; do
+    scope="$(cat "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || echo namespace)"
+    scope_label="$(ops_cluster_scope_label "$scope" "$ns")"
+    lines="$(ops_dashboard_tty_lines)"
+    body_lines=$((lines - 4))
+    [[ "$body_lines" -lt 3 ]] && body_lines=3
+    ops_dashboard_render_header \
+      "GT AI OS — cluster pods" \
+      "n=GT namespace  k=kube-system  a=all  ·  Scope: ${scope_label}" \
+      ""
+    ops_dashboard_kubectl_pods "$scope" "$ns" "$body_lines"
+    sleep "$refresh_secs"
+  done
+}
+
 run_ops_state_log_pane() {
+  local refresh_secs=2 lines body_lines mode work_done=""
   ops_dashboard_paths
   mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
   touch "${GT_AI_OS_OPERATOR_STAGE_LOG}" "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
   printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || true
 
   while true; do
-    local mode scope work_pid work_done=""
     mode="$(cat "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || echo summary)"
+    work_done=""
     if [[ -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" ]]; then
+      local work_pid
       work_pid="$(cat "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" 2>/dev/null || true)"
       if [[ -n "$work_pid" ]] && ! kill -0 "$work_pid" 2>/dev/null; then
-        work_done=" (install/update finished — scroll with Ctrl-b [)"
+        work_done="  ${DIM}(install/update finished — scroll with Ctrl-b [)${RESET}"
       fi
     fi
-    if [[ -t 1 ]]; then
-      clear 2>/dev/null || true
-    fi
-    echo -e "${CYAN}${BOLD}GT AI OS — state log${RESET}  ${DIM}[${mode}]${work_done}${RESET}"
-    echo -e "${DIM}s=summary  d=detailed  h=help${RESET}"
-    echo
+    lines="$(ops_dashboard_tty_lines)"
+    body_lines=$((lines - 4))
+    [[ "$body_lines" -lt 3 ]] && body_lines=3
+    ops_dashboard_render_header \
+      "GT AI OS — state log" \
+      "s=summary  d=detailed  n=GT namespace  k=kube-system  a=all  h=help" \
+      "  ${DIM}[${mode}]${work_done}${RESET}"
     case "$mode" in
       detailed|detail|d)
         if [[ -s "${GT_AI_OS_OPERATOR_WORK_LOG}" ]]; then
-          tail -n 100 "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null
+          tail -n "$body_lines" "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null
         else
           echo "(waiting for install/update output...)"
         fi
         ;;
       *)
         if [[ -s "${GT_AI_OS_OPERATOR_STAGE_LOG}" ]]; then
-          tail -n 50 "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null
+          tail -n "$body_lines" "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null
         elif [[ -s "${GT_AI_OS_OPERATOR_STAGE_FILE}" ]]; then
-          cat "${GT_AI_OS_OPERATOR_STAGE_FILE}" 2>/dev/null
+          tail -n "$body_lines" "${GT_AI_OS_OPERATOR_STAGE_FILE}" 2>/dev/null
         else
           echo "(waiting for install/update steps...)"
         fi
         ;;
     esac
-    echo
-    echo -e "${DIM}────────────────────────────────────────${RESET}"
-    ops_dashboard_help_text
-    read -t 2 -n 1 key 2>/dev/null || continue
-    case "${key:-}" in
-      s|S) printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" ;;
-      d|D) printf '%s\n' "detailed" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" ;;
-      h|H)
-        if [[ -t 1 ]]; then clear 2>/dev/null || true; fi
-        ops_dashboard_help_text
-        read -r -p "Press Enter..." _
-        ;;
-    esac
+    sleep "$refresh_secs"
   done
 }
 
@@ -507,10 +575,11 @@ start_ops_dashboard_session() {
   tmux set-option -t "$session" history-limit 50000 2>/dev/null || true
   tmux set-option -t "$session" remain-on-exit on 2>/dev/null || true
   ops_dashboard_split_right_pane "$session" "$k9s_cmd" || return 1
+  ops_dashboard_install_tmux_keys "$session" "${GT_AI_OS_OPERATOR_OPS_DIR}"
   nohup bash -lc "exec ${work_runner}" >/dev/null 2>&1 &
   echo $! > "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid"
   tmux select-pane -t "${session}:0.0" 2>/dev/null || true
-  tmux display-message -t "$session" "GT AI OS ops dashboard — left: s=summary d=detailed | right: n/k/a pod scope" 2>/dev/null || true
+  tmux display-message -t "$session" "GT AI OS ops dashboard — s/d=state log  n/k/a=pods  h=help (either pane)" 2>/dev/null || true
   return 0
 }
 
@@ -715,10 +784,10 @@ Environment aliases:
   GT_AI_OS_OPERATOR_WORK_LOG (full install/update command output)
 
 Ops dashboard (install/update on a TTY):
-  Two-pane tmux layout: state log (left), k9s pods (right). Install/update runs in the background.
-  Left pane: s=summary stage log (default), d=detailed command output. Scroll with Ctrl-b [.
-  Right pane: k9s pods — n=GT namespace (default), k=kube-system server pods, a=all namespaces.
-  On failure the dashboard stays open for troubleshooting. Detach: Ctrl-b d — reattach: tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
+  Two-pane tmux layout: state log (left), cluster pods (right). Install/update runs in the background.
+  Keys work from either pane (no Ctrl-b prefix): s=summary, d=detailed, n/k/a=pod scope, h=help popup.
+  Scroll log history: Ctrl-b then [. Detach: Ctrl-b d — reattach: tmux attach -t ${DEFAULT_OPS_DASHBOARD_SESSION}
+  Full interactive k9s: menu option 5 or --k9s
 
 Examples:
   $0
