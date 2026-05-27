@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-auto-finish"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-opsdir-perms"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -162,7 +162,65 @@ ops_dashboard_kubectl_pods() {
   kubectl get pods "${args[@]}" -o wide 2>&1 | tail -n "$max_lines"
 }
 
+ensure_operator_ops_dir() {
+  local lib_dir="/var/lib/gt-ai-os"
+  local ops_dir="/var/lib/gt-ai-os/operator-ops"
+  local run_group=""
+
+  if [[ ${EUID:-0} -eq 0 ]]; then
+    install -d -m 0755 "$lib_dir"
+    install -d -m 0775 "$ops_dir"
+    if [[ -n "${SUDO_USER:-}" ]] && id -u "$SUDO_USER" &>/dev/null; then
+      run_group="$(id -gn "$SUDO_USER" 2>/dev/null || true)"
+      [[ -n "$run_group" ]] && chown root:"$run_group" "$ops_dir" 2>/dev/null || true
+    fi
+    chmod 0775 "$ops_dir" 2>/dev/null || true
+    GT_AI_OS_OPERATOR_OPS_DIR="$ops_dir"
+    return 0
+  fi
+
+  run_group="$(id -gn 2>/dev/null || true)"
+  if [[ -d "$ops_dir" && -w "$ops_dir" ]]; then
+    GT_AI_OS_OPERATOR_OPS_DIR="$ops_dir"
+    return 0
+  fi
+
+  if [[ -d "$ops_dir" && ! -w "$ops_dir" ]]; then
+    if sudo install -d -m 0775 -o root -g "${run_group:-root}" "$ops_dir" 2>/dev/null \
+      || sudo chmod 0775 "$ops_dir" 2>/dev/null; then
+      sudo chgrp "${run_group}" "$ops_dir" 2>/dev/null || true
+      sudo chmod -R g+rwX "$ops_dir" 2>/dev/null || true
+    fi
+    if [[ -d "$ops_dir" && -w "$ops_dir" ]]; then
+      GT_AI_OS_OPERATOR_OPS_DIR="$ops_dir"
+      return 0
+    fi
+  fi
+
+  GT_AI_OS_OPERATOR_OPS_DIR="${HOME}/.local/state/gt-ai-os/operator-ops"
+  mkdir -p "$GT_AI_OS_OPERATOR_OPS_DIR" 2>/dev/null \
+    || die "Cannot create operator state directory under ${GT_AI_OS_OPERATOR_OPS_DIR}"
+}
+
+ops_dashboard_set_cluster_scope() {
+  local scope="$1"
+  ensure_operator_ops_dir
+  ops_dashboard_paths
+  printf '%s\n' "$scope" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" \
+    || die "Cannot write ${GT_AI_OS_OPERATOR_CLUSTER_SCOPE} (try: sudo chmod 0775 ${GT_AI_OS_OPERATOR_OPS_DIR})"
+}
+
+ops_dashboard_set_left_view_mode() {
+  local mode="$1"
+  ensure_operator_ops_dir
+  ops_dashboard_paths
+  printf '%s\n' "$mode" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" \
+    || die "Cannot write ${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}"
+}
+
 ops_dashboard_paths() {
+  ensure_operator_ops_dir
+  mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
   GT_AI_OS_OPERATOR_STAGE_FILE="${GT_AI_OS_OPERATOR_OPS_DIR}/stage.txt"
   GT_AI_OS_OPERATOR_STAGE_LOG="${GT_AI_OS_OPERATOR_OPS_DIR}/stage.log"
   GT_AI_OS_OPERATOR_WORK_LOG="${GT_AI_OS_OPERATOR_OPS_DIR}/work.log"
@@ -395,9 +453,14 @@ run_gt_ai_os_k9s() {
   gt_ai_os_cluster_env
   write_gt_ai_os_k9s_config
   ensure_k9s_installed || die "k9s is not installed and could not be downloaded"
-  local ns="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}"
-  ops_dashboard_paths
-  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+  local ns="${NAMESPACE:-${GT_AI_OS_NAMESPACE:-$DEFAULT_NAMESPACE}}"
+  if [[ -t 0 && -z "${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}" ]]; then
+    step "Cluster pod view"
+    ask NAMESPACE "Kubernetes namespace" "$DEFAULT_NAMESPACE"
+    export NAMESPACE GT_AI_OS_NAMESPACE="$NAMESPACE"
+    ns="$NAMESPACE"
+  fi
+  ops_dashboard_set_cluster_scope "namespace"
   run_interactive_k9s_loop "$ns"
 }
 
@@ -442,9 +505,10 @@ ops_k9s_launch_for_scope() {
 
 run_interactive_k9s_loop() {
   local ns="${1:-${NAMESPACE:-${GT_AI_OS_NAMESPACE:-}}}"
+  ensure_operator_ops_dir
   ops_dashboard_paths
   ensure_k9s_installed || die "k9s is not installed and could not be downloaded"
-  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+  ops_dashboard_set_cluster_scope "namespace"
 
   while true; do
     local scope
@@ -454,25 +518,23 @@ run_interactive_k9s_loop() {
     fi
     echo -e "${CYAN}${BOLD}GT AI OS — cluster pods (k9s)${RESET}"
     echo -e "${DIM}Scope: $(ops_cluster_scope_label "$scope" "$ns")${RESET}"
+    echo -e "${DIM}n=namespace  k=kube-system  a=all${RESET}"
     echo
     if ! ops_cluster_api_ready; then
       echo "Waiting for Kubernetes API..."
-      echo -e "${DIM}Controls: n=namespace  k=kube-system  a=all${RESET}"
       read -t 3 -n 1 key 2>/dev/null || true
       case "${key:-}" in
-        n|N) printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
-        k|K) printf '%s\n' "kube-system" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
-        a|A) printf '%s\n' "all" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+        n|N) ops_dashboard_set_cluster_scope "namespace" ;;
+        k|K) ops_dashboard_set_cluster_scope "kube-system" ;;
+        a|A) ops_dashboard_set_cluster_scope "all" ;;
       esac
       continue
     fi
-    echo -e "${DIM}Launching k9s pods view. Press q in k9s to change scope.${RESET}"
-    echo -e "${DIM}Before launch: n=namespace  k=kube-system  a=all${RESET}"
     read -t 5 -n 1 key 2>/dev/null || true
     case "${key:-}" in
-      n|N) printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"; scope=namespace ;;
-      k|K) printf '%s\n' "kube-system" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"; scope=kube-system ;;
-      a|A) printf '%s\n' "all" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"; scope=all ;;
+      n|N) ops_dashboard_set_cluster_scope "namespace"; scope=namespace ;;
+      k|K) ops_dashboard_set_cluster_scope "kube-system"; scope=kube-system ;;
+      a|A) ops_dashboard_set_cluster_scope "all"; scope=all ;;
     esac
     scope="$(cat "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || echo namespace)"
     ops_k9s_launch_for_scope "$scope" "$ns"
@@ -487,9 +549,9 @@ run_interactive_k9s_loop() {
     local choice=""
     read -r -p "Scope [n/k/a]: " choice
     case "$choice" in
-      k|K|kube-system) printf '%s\n' "kube-system" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
-      a|A|all) printf '%s\n' "all" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
-      n|N|namespace|"") printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ;;
+      k|K|kube-system) ops_dashboard_set_cluster_scope "kube-system" ;;
+      a|A|all) ops_dashboard_set_cluster_scope "all" ;;
+      n|N|namespace|"") ops_dashboard_set_cluster_scope "namespace" ;;
       *) warn "Unknown scope: ${choice}" ;;
     esac
   done
@@ -500,7 +562,7 @@ run_ops_k9s_pane() {
   local refresh_secs=3 lines body_lines scope scope_label
   ops_dashboard_paths
   gt_ai_os_cluster_env
-  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+  ops_dashboard_set_cluster_scope "namespace"
 
   while true; do
     scope="$(cat "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || echo namespace)"
@@ -522,7 +584,7 @@ run_ops_state_log_pane() {
   ops_dashboard_paths
   mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
   touch "${GT_AI_OS_OPERATOR_STAGE_LOG}" "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
-  printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || true
+  ops_dashboard_set_left_view_mode "summary"
 
   while true; do
     mode="$(cat "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || echo summary)"
@@ -713,8 +775,8 @@ maybe_wrap_ops_dashboard() {
   : > "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null || true
   : > "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
   rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" "${GT_AI_OS_OPERATOR_WORK_EXIT}" 2>/dev/null || true
-  printf '%s\n' "summary" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || true
-  printf '%s\n' "namespace" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || true
+  ops_dashboard_set_left_view_mode "summary"
+  ops_dashboard_set_cluster_scope "namespace"
   operator_publish_stage "Starting ${COMMAND_MODE}..."
 
   left_cmd="${script_path} --internal-state-log-pane"
