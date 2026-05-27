@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-scope-write"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-27-limited-tty"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -47,7 +47,9 @@ GT_AI_OS_OPERATOR_INSTALL_TMPDIR=""
 GT_AI_OS_OPERATOR_OPS_DASHBOARD="${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}"
 
 banner() {
-  [[ -t 1 ]] && clear
+  if [[ -t 1 ]]; then
+    clear 2>/dev/null || true
+  fi
   echo -e "${CYAN}${BOLD}"
   echo "  ╔══════════════════════════════════════════════╗"
   echo "  ║     GT AI OS  —  Operator CLI                ║"
@@ -854,6 +856,12 @@ maybe_wrap_ops_dashboard() {
   local work_override="${1:-}"
   [[ "${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}" == "1" ]] || return 0
   [[ "${GT_AI_OS_OPERATOR_IN_OPS_DASHBOARD:-}" == "1" || "$OPS_DASHBOARD_REEXEC" -eq 1 ]] && return 0
+  case "${COMMAND_MODE:-}" in
+    interactive|upgrade-interactive)
+      info "Interactive wizard runs in the foreground (ops dashboard disabled for prompts)"
+      return 0
+      ;;
+  esac
   [[ -t 1 ]] || {
     warn "Not a TTY — ops dashboard disabled; continuing in plain mode"
     return 0

@@ -39,6 +39,8 @@ Full interactive **k9s**: menu **5** or **`--k9s`**.
 
 Disable dashboard: `GT_AI_OS_OPERATOR_OPS_DASHBOARD=0` or `--no-ops-dashboard`.
 
+**Guacamole / limited browser shells:** Interactive install and upgrade always run in the foreground (no ops dashboard) so wizard prompts keep stdin. The operator tolerates terminals where `clear` exits non-zero (common in Guacamole).
+
 ## Direct flags
 
 | Action | Flag |
