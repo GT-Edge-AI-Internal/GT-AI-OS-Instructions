@@ -22,7 +22,7 @@
 set -euo pipefail
 
 DEFAULT_RAW_URL="https://raw.githubusercontent.com/GT-Edge-AI-Internal/GT-AI-OS-Instructions/operator-latest/operator/gt-ai-os-operator.sh"
-OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-opsdir-perms"
+OPERATOR_SCRIPT_ID="gt-ai-os-operator-2026-05-26-ops-preserve-config"
 OPERATOR_SYSTEM_CMD="/usr/local/bin/gt-ai-os-operator"
 DEFAULT_INTERACTIVE_INSTALL_DIR="${GT_AI_OS_INSTALL_DIR:-${HOME}/gt-ai-os-install}"
 DEFAULT_OPERATOR_SCRIPTS_DIR="/var/lib/gt-ai-os/operator-scripts"
@@ -200,6 +200,47 @@ ensure_operator_ops_dir() {
   GT_AI_OS_OPERATOR_OPS_DIR="${HOME}/.local/state/gt-ai-os/operator-ops"
   mkdir -p "$GT_AI_OS_OPERATOR_OPS_DIR" 2>/dev/null \
     || die "Cannot create operator state directory under ${GT_AI_OS_OPERATOR_OPS_DIR}"
+}
+
+ops_dashboard_init_cluster_scope() {
+  local default="${1:-namespace}"
+  ensure_operator_ops_dir
+  ops_dashboard_paths
+  if [[ ! -f "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" ]]; then
+    printf '%s\n' "$default" > "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" \
+      || die "Cannot write ${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}"
+  fi
+}
+
+ops_dashboard_init_left_view_mode() {
+  local default="${1:-summary}"
+  ensure_operator_ops_dir
+  ops_dashboard_paths
+  if [[ ! -f "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" ]]; then
+    printf '%s\n' "$default" > "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" \
+      || die "Cannot write ${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}"
+  fi
+}
+
+# New install/update session only — archive prior run logs; never touch scope/view prefs.
+ops_dashboard_begin_new_work_session() {
+  local ts archive_dir
+  ensure_operator_ops_dir
+  ops_dashboard_paths
+  archive_dir="${GT_AI_OS_OPERATOR_OPS_DIR}/archive"
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p "$archive_dir" 2>/dev/null || true
+  local f base
+  for f in stage.log work.log stage.txt work.exit work.pid; do
+    base="${GT_AI_OS_OPERATOR_OPS_DIR}/${f}"
+    [[ -e "$base" ]] || continue
+    mv "$base" "${archive_dir}/${f}.${ts}" 2>/dev/null || true
+  done
+  : > "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null || true
+  : > "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
+  rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" "${GT_AI_OS_OPERATOR_WORK_EXIT}" 2>/dev/null || true
+  ops_dashboard_set_left_view_mode "summary"
+  ops_dashboard_init_cluster_scope "namespace"
 }
 
 ops_dashboard_set_cluster_scope() {
@@ -460,7 +501,7 @@ run_gt_ai_os_k9s() {
     export NAMESPACE GT_AI_OS_NAMESPACE="$NAMESPACE"
     ns="$NAMESPACE"
   fi
-  ops_dashboard_set_cluster_scope "namespace"
+  ops_dashboard_init_cluster_scope "namespace"
   run_interactive_k9s_loop "$ns"
 }
 
@@ -508,7 +549,7 @@ run_interactive_k9s_loop() {
   ensure_operator_ops_dir
   ops_dashboard_paths
   ensure_k9s_installed || die "k9s is not installed and could not be downloaded"
-  ops_dashboard_set_cluster_scope "namespace"
+  ops_dashboard_init_cluster_scope "namespace"
 
   while true; do
     local scope
@@ -562,7 +603,7 @@ run_ops_k9s_pane() {
   local refresh_secs=3 lines body_lines scope scope_label
   ops_dashboard_paths
   gt_ai_os_cluster_env
-  ops_dashboard_set_cluster_scope "namespace"
+  ops_dashboard_init_cluster_scope "namespace"
 
   while true; do
     scope="$(cat "${GT_AI_OS_OPERATOR_CLUSTER_SCOPE}" 2>/dev/null || echo namespace)"
@@ -584,7 +625,7 @@ run_ops_state_log_pane() {
   ops_dashboard_paths
   mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
   touch "${GT_AI_OS_OPERATOR_STAGE_LOG}" "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
-  ops_dashboard_set_left_view_mode "summary"
+  ops_dashboard_init_left_view_mode "summary"
 
   while true; do
     mode="$(cat "${GT_AI_OS_OPERATOR_LEFT_VIEW_MODE}" 2>/dev/null || echo summary)"
@@ -772,11 +813,7 @@ maybe_wrap_ops_dashboard() {
 
   mkdir -p "${GT_AI_OS_OPERATOR_OPS_DIR}" 2>/dev/null || true
   ops_dashboard_paths
-  : > "${GT_AI_OS_OPERATOR_STAGE_LOG}" 2>/dev/null || true
-  : > "${GT_AI_OS_OPERATOR_WORK_LOG}" 2>/dev/null || true
-  rm -f "${GT_AI_OS_OPERATOR_OPS_DIR}/work.pid" "${GT_AI_OS_OPERATOR_WORK_EXIT}" 2>/dev/null || true
-  ops_dashboard_set_left_view_mode "summary"
-  ops_dashboard_set_cluster_scope "namespace"
+  ops_dashboard_begin_new_work_session
   operator_publish_stage "Starting ${COMMAND_MODE}..."
 
   left_cmd="${script_path} --internal-state-log-pane"
@@ -1099,6 +1136,7 @@ install_operator_system_command() {
   [[ -f "$src" ]] || die "Could not resolve operator script path: $0"
   operator_system_command_needs_install "$src" || return 0
 
+  # Refresh system binary only — never modify ${GT_AI_OS_OPERATOR_OPS_DIR} state or prefs.
   if [[ ${EUID:-0} -eq 0 ]]; then
     install -m 0755 "$src" "$OPERATOR_SYSTEM_CMD"
   elif sudo install -m 0755 "$src" "$OPERATOR_SYSTEM_CMD"; then
