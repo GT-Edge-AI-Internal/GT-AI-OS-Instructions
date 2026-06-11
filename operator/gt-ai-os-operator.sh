@@ -1850,6 +1850,8 @@ run_nuke() {
 }
 
 reexec_non_interactive_as_root() {
+  local dash_args=()
+  [[ "${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}" == "0" ]] && dash_args=(--no-ops-dashboard)
   exec sudo -E \
     GT_AI_OS_GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN}" \
     GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN}" \
@@ -1864,9 +1866,11 @@ reexec_non_interactive_as_root() {
     GT_AI_OS_OPERATOR_SCRIPTS_DIR="${OPERATOR_SCRIPTS_DIR}" \
     GT_AI_OS_CNPG_ROLLOUT_TIMEOUT="${GT_AI_OS_CNPG_ROLLOUT_TIMEOUT:-}" \
     GT_AI_OS_GITHUB_API_BASE_URL="${API_BASE_URL}" \
+    GT_AI_OS_OPERATOR_OPS_DASHBOARD="${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}" \
     "$0" \
     --non-interactive \
     --privileged-reexec \
+    "${dash_args[@]}" \
     --version "$VERSION" \
     --repo "$RELEASE_REPO" \
     --lan-ip "$LAN_IP" \
@@ -1875,6 +1879,8 @@ reexec_non_interactive_as_root() {
 }
 
 reexec_upgrade_non_interactive_as_root() {
+  local dash_args=()
+  [[ "${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}" == "0" ]] && dash_args=(--no-ops-dashboard)
   exec sudo -E \
     GT_AI_OS_GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}" \
     GITHUB_TOKEN="${GT_AI_OS_GITHUB_TOKEN:-${GITHUB_TOKEN:-}}" \
@@ -1888,9 +1894,11 @@ reexec_upgrade_non_interactive_as_root() {
     OPERATOR_SCRIPTS_DIR="${OPERATOR_SCRIPTS_DIR}" \
     GT_AI_OS_OPERATOR_SCRIPTS_DIR="${OPERATOR_SCRIPTS_DIR}" \
     GT_AI_OS_GITHUB_API_BASE_URL="${API_BASE_URL}" \
+    GT_AI_OS_OPERATOR_OPS_DASHBOARD="${GT_AI_OS_OPERATOR_OPS_DASHBOARD:-1}" \
     "$0" \
     --upgrade-non-interactive \
     --privileged-reexec \
+    "${dash_args[@]}" \
     --version "$VERSION" \
     --repo "$RELEASE_REPO" \
     --namespace "$NAMESPACE" \
